@@ -50,11 +50,17 @@ All harness compaction and Harness^2 weekly evolution target exactly eight decla
 7. `pitfalls` — compacted `PITFALLS.md` failure knowledge base
 8. `runbook` — compacted `RUNBOOK.md` operational playbook
 
-## Formal Verification Plan (`everystate@0.4.6`)
+## Formal Verification (`everystate@0.4.6`)
 
-Concurrent and stateful protocols will be specified in TLA+ (`specs/*.tla`) and verified with `bunx everystate@0.4.6 -workers auto SPEC.tla` plus `everystate conform` against test JSONL traces:
+Concurrent and stateful protocols are specified in TLA+ (`specs/*.tla`) and verified with `bunx everystate@0.4.6 -workers auto SPEC.tla` plus `everystate conform` against JSONL trace conformance tests:
 
-- `T03`: Atomic Trajectory Vault append, deduplication, and crash-safe rename invariants
-- `T04`: 3x Admission Filter monotonic state promotion invariants
-- `T05`: UCB1 slot selection, circuit-breaker open/half-open/closed transitions, and rate-limit fallback
-- `T08`: Conditional LoRA canary promotion and automated rollback safety
+- `T03` (`specs/VaultAtomic.tla`, 36 distinct states): Atomic Trajectory Vault append, deduplication, and crash-safe rename invariants
+- `T04` (`specs/TripleFilter.tla`, 1735 distinct states): 3x Admission Filter monotonic state promotion invariants
+- `T05` (`specs/RouterFallback.tla`, 7101 distinct states): UCB1 slot selection, circuit-breaker open/half-open/closed transitions, and rate-limit fallback
+- `T08` (`specs/CanaryRollback.tla`, 58 distinct states): Conditional LoRA canary promotion and automated rollback safety
+
+## Factory Integration Alignment (`open_conductor.factory_adapter`)
+
+- **Trajectory Import & Deduplication**: skips live-only `delta` stream frames, deduplicates adapter events by `ReplayKey=(agent, pod_run, seq)`, enforces stored `BlobRef` (`{blob, media_type, bytes}`) while rejecting unstored `blob_file` references, preserves multi-attempt `turn_id` retry chains, and scrubs secrets/PII before Vault admission.
+- **Same-Harness `AgentPatch`**: `build_factory_agent_patch` builds strict `{model, instructions}` patch payloads only within a single harness and rejects cross-harness switches.
+- **Strict `factoryd` Projection**: `project_factoryd_harnesses` exports only `{image, adapter}` keys (without NUL bytes or empty executables) so Open-Conductor metadata stays outside strict `onlyKeys` harness validation.

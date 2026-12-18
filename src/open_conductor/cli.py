@@ -22,9 +22,10 @@ from open_conductor.contracts import (
     write_text_atomic,
 )
 from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
+from open_conductor.factory_adapter import convert_factory_records
 from open_conductor.router import UCB1Router
-from open_conductor.types import ContractError
-from open_conductor.vault import TrajectoryVault
+from open_conductor.types import ContractError, PolicyId, SlotId, TaskKey
+from open_conductor.vault import AppendStatus, TrajectoryVault
 
 ValidatorFn = Callable[[Mapping[str, object]], object]
 
@@ -96,6 +97,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run $0 Dream-RSI offline replay and propose Harness^2 mutations.",
     )
     replay_parser.add_argument("vault_path", type=Path)
+
+    factory_parser = subparsers.add_parser(
+        "factory-import",
+        help="Import factory NDJSON records into scrubbed TrajectoryRecords or a Vault.",
+    )
+    factory_parser.add_argument("records_path", type=Path)
+    factory_parser.add_argument("--slot-id", required=True)
+    factory_parser.add_argument("--policy-id", required=True)
+    factory_parser.add_argument("--task-key", required=True)
+    factory_parser.add_argument("--output", type=Path, default=None)
 
     return parser
 
@@ -245,6 +256,64 @@ def _handle_replay_evolution(vault_path: Path) -> int:
     return 0
 
 
+def _handle_factory_import(
+    records_path: Path,
+    slot_id: str,
+    policy_id: str,
+    task_key: str,
+    output: Path | None,
+) -> int:
+    try:
+        raw_text = records_path.read_text(encoding="utf-8")
+        raw_records: list[Mapping[str, object]] = []
+        for line_no, line in enumerate(raw_text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            loaded: object = json.loads(stripped)
+            if not isinstance(loaded, Mapping):
+                raise ContractError(f"{records_path}:{line_no}: expected JSON object")
+            item: dict[str, object] = {}
+            for key, value in loaded.items():
+                if not isinstance(key, str):
+                    raise ContractError(f"{records_path}:{line_no}: keys must be strings")
+                item[key] = value
+            raw_records.append(item)
+
+        if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
+            raise ContractError("slot_id, policy_id, and task_key must be non-empty")
+
+        result = convert_factory_records(
+            raw_records,
+            slot_id=SlotId(slot_id),
+            policy_id=PolicyId(policy_id),
+            task_key=TaskKey(task_key),
+        )
+        if output is not None:
+            vault = TrajectoryVault(output)
+            added = 0
+            for rec in result.records:
+                if vault.append(rec) is AppendStatus.ADDED:
+                    added += 1
+            summary = {
+                "imported": len(result.records),
+                "added": added,
+                "skipped_deltas": result.skipped_deltas,
+                "deduplicated_events": result.deduplicated_events,
+                "fallback_triggers": [trig.value for trig in result.fallback_triggers],
+            }
+            print(json.dumps(summary))
+        else:
+            lines = [
+                json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in result.records
+            ]
+            sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+    except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -276,5 +345,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "replay-evolution":
         replay_vault: Path = args.vault_path
         return _handle_replay_evolution(replay_vault)
+    if args.command == "factory-import":
+        rec_path: Path = args.records_path
+        slot_arg: str = args.slot_id
+        policy_arg: str = args.policy_id
+        task_arg: str = args.task_key
+        out_vault: Path | None = args.output
+        return _handle_factory_import(rec_path, slot_arg, policy_arg, task_arg, out_vault)
     parser.print_help(sys.stderr)
     return 2

@@ -263,3 +263,98 @@ class TestCli(unittest.TestCase):
             self.assertEqual(summary["sample_count"], 1)
             self.assertEqual(summary["proposal_count"], 1)
             self.assertEqual(summary["proposals"][0]["target_part"], "routing_policy")
+
+    def test_factory_import_command(self) -> None:
+        events = [
+            {
+                "id": "ev_01",
+                "agent": "ag_01",
+                "turn": "tu_01",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 1,
+                "at": "2026-12-18T12:00:00Z",
+                "type": "delta",
+                "payload": {"text": "stream"},
+            },
+            {
+                "id": "ev_02",
+                "agent": "ag_01",
+                "turn": "tu_01",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 2,
+                "at": "2026-12-18T12:00:01Z",
+                "type": "step_end",
+                "payload": {
+                    "kind": "verify",
+                    "ok": True,
+                    "latency_ms": 50,
+                    "usage": {"input": 20, "output": 5},
+                },
+            },
+            {
+                "id": "ev_03",
+                "agent": "ag_01",
+                "turn": "tu_01",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 2,
+                "at": "2026-12-18T12:00:01Z",
+                "type": "step_end",
+                "payload": {"kind": "verify", "ok": True, "latency_ms": 50},
+            },
+            {
+                "id": "ev_04",
+                "agent": "ag_01",
+                "turn": "tu_01",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 3,
+                "at": "2026-12-18T12:00:02Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ndjson_path = Path(tmpdir) / "factory.ndjson"
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            ndjson_path.write_text(
+                "\n".join(json.dumps(item) for item in events) + "\n",
+                encoding="utf-8",
+            )
+
+            proc = _run_cli(
+                "factory-import",
+                str(ndjson_path),
+                "--slot-id",
+                "slot-primary",
+                "--policy-id",
+                "ucb1-v1",
+                "--task-key",
+                "repo/t09",
+                "--output",
+                str(vault_path),
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["imported"], 1)
+            self.assertEqual(summary["added"], 1)
+            self.assertEqual(summary["skipped_deltas"], 1)
+            self.assertEqual(summary["deduplicated_events"], 1)
+            self.assertTrue(vault_path.exists())
+
+            stdout_proc = _run_cli(
+                "factory-import",
+                str(ndjson_path),
+                "--slot-id",
+                "slot-primary",
+                "--policy-id",
+                "ucb1-v1",
+                "--task-key",
+                "repo/t09",
+            )
+            self.assertEqual(stdout_proc.returncode, 0, msg=stdout_proc.stderr)
+            exported_lines = stdout_proc.stdout.strip().splitlines()
+            self.assertEqual(len(exported_lines), 1)
+            self.assertEqual(json.loads(exported_lines[0])["attempt_id"], "tu_01.a1")
