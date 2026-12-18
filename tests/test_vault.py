@@ -20,15 +20,25 @@ from open_conductor import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BUNDLED_BUNX = Path("/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-x64/1.4.5/bin/bunx")
 
 
 def _find_bunx() -> str | None:
     on_path = shutil.which("bunx")
     if on_path is not None:
         return on_path
-    if BUNDLED_BUNX.is_file():
-        return str(BUNDLED_BUNX)
+    bundled = (
+        Path.home()
+        / ".config"
+        / "OpenBot"
+        / "provider-runtimes"
+        / "bun"
+        / "linux-x64"
+        / "1.4.5"
+        / "bin"
+        / "bunx"
+    )
+    if bundled.is_file():
+        return str(bundled)
     return None
 
 
