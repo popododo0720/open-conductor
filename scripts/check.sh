@@ -47,6 +47,7 @@ if command -v mypy >/dev/null 2>&1; then
     mypy src tests
 fi
 
-if [ -d specs ] && find specs -name '*.tla' | grep -q .; then
+BUNDLED_BUN="${HOME}/.config/OpenBot/provider-runtimes/bun/linux-x64/1.4.5/bin"
+if [ -d specs ] && find specs -name '*.tla' | grep -q . && { command -v bunx >/dev/null 2>&1 || [ -x "$BUNDLED_BUN/bunx" ]; }; then
     ./scripts/verify-tla.sh
 fi
