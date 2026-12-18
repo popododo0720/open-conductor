@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from open_conductor.admission import (
+    DEFAULT_INCIDENT_FREE_WINDOW,
+    AdmissionDecision,
+    AdmissionEvidence,
+    AdmissionState,
+    AdmissionTracker,
+    evaluate_admission,
+    filter_admitted_records,
+)
 from open_conductor.contracts import (
     TrajectoryScrubResult,
     load_contract_schema,
@@ -52,6 +61,11 @@ from open_conductor.vault import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "DEFAULT_INCIDENT_FREE_WINDOW",
+    "AdmissionDecision",
+    "AdmissionEvidence",
+    "AdmissionState",
+    "AdmissionTracker",
     "AppendStatus",
     "AttemptId",
     "CompactionConfig",
@@ -80,6 +94,8 @@ __all__ = [
     "VaultConflictError",
     "VaultStats",
     "check_byom_hygiene",
+    "evaluate_admission",
+    "filter_admitted_records",
     "load_contract_schema",
     "parse_harness_config",
     "parse_json_file",

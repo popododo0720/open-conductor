@@ -170,3 +170,22 @@ class TestCli(unittest.TestCase):
             self.assertEqual(stats["triple_filtered"], 1)
             self.assertEqual(stats["roots"], 1)
             self.assertEqual(stats["slots"], {"slot-primary": 1})
+
+    def test_filter_vault_command(self) -> None:
+        admitted_rec = dict(_valid_samples()[0][1])
+        rejected_rec = dict(_valid_samples()[0][1])
+        rejected_rec["attempt_id"] = "att-002"
+        rejected_rec["pr_merged"] = False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            out_path = Path(tmpdir) / "admitted.jsonl"
+            vault_path.write_text(
+                json.dumps(admitted_rec) + "\n" + json.dumps(rejected_rec) + "\n",
+                encoding="utf-8",
+            )
+            proc = _run_cli("filter-vault", str(vault_path), "--output", str(out_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("admitted=1/2", proc.stdout)
+            lines = out_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["attempt_id"], "att-001")
