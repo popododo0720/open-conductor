@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    return subprocess.run(
+        [sys.executable, "-m", "open_conductor", *args],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _valid_samples() -> tuple[tuple[str, dict[str, object]], ...]:
+    trajectory: dict[str, object] = {
+        "schema_version": "1.0",
+        "attempt_id": "att-001",
+        "parent_attempt_id": None,
+        "run_id": "run-001",
+        "task_key": "repo/task-01",
+        "slot_id": "slot-primary",
+        "policy_id": "ucb1-v1",
+        "policy_params": {"exploration_c": 1.4},
+        "eval_score": 1.0,
+        "sealed_eval_passed": True,
+        "pr_merged": True,
+        "incident_free_24h": True,
+        "scrubbed": True,
+        "outcome": "success",
+        "created_at": "2026-12-18T12:00:00Z",
+        "steps": [],
+    }
+    router_policy: dict[str, object] = {
+        "schema_version": "1.0",
+        "policy_id": "ucb1-v1",
+        "exploration_c": 1.414,
+        "slots": [
+            {
+                "slot_id": "slot-primary",
+                "priority": 1,
+                "max_consecutive_failures": 3,
+                "cooldown_seconds": 60,
+                "rate_limit_backoff_seconds": 30,
+            }
+        ],
+        "fallback_order": ["slot-primary"],
+    }
+    harness_config: dict[str, object] = {
+        "schema_version": "1.0",
+        "parts": {
+            "instructions": "AGENTS.md",
+            "skills": ".agents/skills",
+            "tools": "harness/tools.json",
+            "hooks": "harness/hooks.json",
+            "eval_gates": "harness/eval_gates.json",
+            "routing_policy": "harness/routing_policy.json",
+            "pitfalls": "PITFALLS.md",
+            "runbook": "RUNBOOK.md",
+        },
+        "compaction": {
+            "prune_after_days": 30,
+            "pitfalls_file": "PITFALLS.md",
+            "runbook_file": "RUNBOOK.md",
+        },
+        "evolution": {
+            "golden_min_pass_rate": 0.95,
+            "holdout_min_pass_rate": 0.9,
+            "max_regression_delta": 0.02,
+        },
+    }
+    return (
+        ("trajectory", trajectory),
+        ("router-policy", router_policy),
+        ("harness-config", harness_config),
+    )
+
+
+class TestCli(unittest.TestCase):
+    def test_version_flag(self) -> None:
+        proc = _run_cli("--version")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("open-conductor 0.1.0", proc.stdout)
+
+    def test_validate_example_overlay(self) -> None:
+        proc = _run_cli("validate-contract", "overlay", "overlays/example/overlay.example.json")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("overlay: valid", proc.stdout)
+
+    def test_validate_valid_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for kind, payload in _valid_samples():
+                target = Path(tmpdir) / f"{kind}.json"
+                target.write_text(json.dumps(payload), encoding="utf-8")
+                proc = _run_cli("validate-contract", kind, str(target))
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn(f"{kind}: valid", proc.stdout)
+
+    def test_validate_invalid_payload_returns_exit_2(self) -> None:
+        bad_payload = dict(_valid_samples()[0][1])
+        bad_payload["schema_version"] = "9.9"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "bad.json"
+            target.write_text(json.dumps(bad_payload), encoding="utf-8")
+            proc = _run_cli("validate-contract", "trajectory", str(target))
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(proc.stderr.startswith("error:"))
+
+    def test_missing_file_returns_exit_2(self) -> None:
+        proc = _run_cli("validate-contract", "trajectory", "nonexistent-file.json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stderr.startswith("error:"))
+
+    def test_no_subcommand_returns_exit_2(self) -> None:
+        proc = _run_cli()
+        self.assertEqual(proc.returncode, 2)

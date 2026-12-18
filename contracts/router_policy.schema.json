@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popododo0720/open-conductor/blob/main/contracts/router_policy.schema.json",
+  "title": "RouterPolicy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy_id",
+    "exploration_c",
+    "slots",
+    "fallback_order"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "policy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "exploration_c": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "slots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "slot_id",
+          "priority",
+          "max_consecutive_failures",
+          "cooldown_seconds",
+          "rate_limit_backoff_seconds"
+        ],
+        "properties": {
+          "slot_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_consecutive_failures": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "cooldown_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rate_limit_backoff_seconds": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "fallback_order": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+      }
+    }
+  }
+}

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popododo0720/open-conductor/blob/main/contracts/trajectory.schema.json",
+  "title": "TrajectoryRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "attempt_id",
+    "parent_attempt_id",
+    "run_id",
+    "task_key",
+    "slot_id",
+    "policy_id",
+    "policy_params",
+    "eval_score",
+    "sealed_eval_passed",
+    "pr_merged",
+    "incident_free_24h",
+    "scrubbed",
+    "outcome",
+    "created_at",
+    "steps"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "attempt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_attempt_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "slot_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{1,63}$"
+    },
+    "policy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy_params": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean"]
+      }
+    },
+    "eval_score": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "sealed_eval_passed": {
+      "type": "boolean"
+    },
+    "pr_merged": {
+      "type": "boolean"
+    },
+    "incident_free_24h": {
+      "type": "boolean"
+    },
+    "scrubbed": {
+      "type": "boolean"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["success", "failure", "rate_limited", "timeout", "cancelled"]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_index", "kind", "ok", "latency_ms", "token_count"],
+        "properties": {
+          "step_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["plan", "tool", "edit", "verify", "review"]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "latency_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "token_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}
