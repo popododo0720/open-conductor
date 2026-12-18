@@ -292,7 +292,7 @@ class TestContracts(unittest.TestCase):
         self.assertIn(SlotId("slot-primary"), overlay.slots)
         self.assertIsNone(overlay.slots[SlotId("slot-local")].api_key_env)
 
-        bad_key_env = {
+        bad_key_env: dict[str, object] = {
             "schema_version": "1.0",
             "overlay_id": "bad",
             "slots": {
@@ -308,7 +308,7 @@ class TestContracts(unittest.TestCase):
             parse_overlay_config(bad_key_env)
 
         private_ip = ".".join(("10", "0", "0", "1"))
-        bad_endpoint = {
+        bad_endpoint: dict[str, object] = {
             "schema_version": "1.0",
             "overlay_id": "bad-ip",
             "slots": {

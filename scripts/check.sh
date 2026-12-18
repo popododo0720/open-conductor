@@ -10,6 +10,7 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 
 python3 - <<'PY'
 import json
+import subprocess
 import sys
 import tokenize
 from pathlib import Path
@@ -30,12 +31,9 @@ for py_root in (Path("src"), Path("tests")):
                 if tok.type == tokenize.COMMENT:
                     raise SystemExit(f"{py_file}:{tok.start[0]}: unexpected comment {tok.string!r}")
 
-for tracked in sorted(Path(".").rglob("*")):
-    if not tracked.is_file():
-        continue
-    if ".git" in tracked.parts or "__pycache__" in tracked.parts:
-        continue
-    if tracked.suffix in {".json", ".md", ".toml", ".yml", ".yaml", ".sh"}:
+for rel_path in subprocess.check_output(["git", "ls-files"], text=True).splitlines():
+    tracked = Path(rel_path)
+    if tracked.is_file() and tracked.suffix in {".json", ".md", ".toml", ".yml", ".yaml", ".sh"}:
         validate_public_hygiene(tracked.read_text(encoding="utf-8"), field=str(tracked))
 
 print("hygiene-and-schema-check: ok")

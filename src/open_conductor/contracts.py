@@ -262,9 +262,7 @@ def _parse_policy_params(value: object, field: str) -> Mapping[str, PolicyParamV
     raw_map = _require_mapping(value, field)
     parsed: dict[str, PolicyParamValue] = {}
     for key, item in raw_map.items():
-        if isinstance(item, bool | str):
-            parsed[key] = item
-        elif isinstance(item, int):
+        if isinstance(item, bool | str | int):
             parsed[key] = item
         elif isinstance(item, float):
             if not math.isfinite(item):

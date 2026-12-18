@@ -35,7 +35,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 python_version = "py312"
 strict = true
 mypy_path = "src"
-packages = ["open_conductor"]
+files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
