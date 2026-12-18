@@ -21,6 +21,7 @@ from open_conductor.contracts import (
     trajectory_to_dict,
     write_text_atomic,
 )
+from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
 from open_conductor.router import UCB1Router
 from open_conductor.types import ContractError
 from open_conductor.vault import TrajectoryVault
@@ -89,6 +90,12 @@ def _build_parser() -> argparse.ArgumentParser:
     compact_parser.add_argument("vault_path", type=Path)
     compact_parser.add_argument("--repo-root", type=Path, required=True)
     compact_parser.add_argument("--now", type=str, default=None)
+
+    replay_parser = subparsers.add_parser(
+        "replay-evolution",
+        help="Run $0 Dream-RSI offline replay and propose Harness^2 mutations.",
+    )
+    replay_parser.add_argument("vault_path", type=Path)
 
     return parser
 
@@ -212,6 +219,32 @@ def _handle_compact(
     return 0
 
 
+def _handle_replay_evolution(vault_path: Path) -> int:
+    try:
+        records = TrajectoryVault(vault_path).load_all()
+        samples = dream_rsi_offline_replay(records)
+        proposals = propose_harness_mutations(samples)
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "sample_count": len(samples),
+        "proposal_count": len(proposals),
+        "proposals": [
+            {
+                "proposal_id": prop.proposal_id,
+                "target_part": prop.target_part.value,
+                "estimated_gain": prop.estimated_gain,
+                "patch": dict(prop.patch),
+            }
+            for prop in proposals
+        ],
+    }
+    print(json.dumps(payload))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -240,5 +273,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         root_path: Path = args.repo_root
         raw_now: str | None = args.now
         return _handle_compact(cfg_path, v_path, root_path, raw_now)
+    if args.command == "replay-evolution":
+        replay_vault: Path = args.vault_path
+        return _handle_replay_evolution(replay_vault)
     parser.print_help(sys.stderr)
     return 2

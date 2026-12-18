@@ -241,3 +241,25 @@ class TestCli(unittest.TestCase):
             )
             self.assertEqual(second.returncode, 0, msg=second.stderr)
             self.assertEqual(json.loads(second.stdout)["files_written"], [])
+
+    def test_replay_evolution_command(self) -> None:
+        root_rec = dict(_valid_samples()[0][1])
+        root_rec["attempt_id"] = "att-root"
+        root_rec["eval_score"] = 0.6
+        child_rec = dict(_valid_samples()[0][1])
+        child_rec["attempt_id"] = "att-child"
+        child_rec["parent_attempt_id"] = "att-root"
+        child_rec["eval_score"] = 0.9
+        child_rec["policy_params"] = {"exploration_c": 1.2}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            vault_path.write_text(
+                json.dumps(root_rec) + "\n" + json.dumps(child_rec) + "\n",
+                encoding="utf-8",
+            )
+            proc = _run_cli("replay-evolution", str(vault_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["sample_count"], 1)
+            self.assertEqual(summary["proposal_count"], 1)
+            self.assertEqual(summary["proposals"][0]["target_part"], "routing_policy")
