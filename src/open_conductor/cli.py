@@ -18,6 +18,7 @@ from open_conductor.contracts import (
     write_text_atomic,
 )
 from open_conductor.types import ContractError
+from open_conductor.vault import TrajectoryVault
 
 ValidatorFn = Callable[[Mapping[str, object]], object]
 
@@ -55,6 +56,12 @@ def _build_parser() -> argparse.ArgumentParser:
     scrub_parser.add_argument("path", type=Path)
     scrub_parser.add_argument("--output", type=Path, default=None)
 
+    stats_parser = subparsers.add_parser(
+        "vault-stats",
+        help="Print JSON statistics for a Trajectory Vault JSONL file.",
+    )
+    stats_parser.add_argument("path", type=Path)
+
     return parser
 
 
@@ -88,6 +95,22 @@ def _handle_scrub_trajectory(path: Path, output: Path | None) -> int:
     return 0
 
 
+def _handle_vault_stats(path: Path) -> int:
+    try:
+        stats = TrajectoryVault(path).stats()
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    payload = {
+        "total_records": stats.total_records,
+        "triple_filtered": stats.triple_filtered,
+        "roots": stats.roots,
+        "slots": dict(stats.slots),
+    }
+    print(json.dumps(payload))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -99,5 +122,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         in_path: Path = args.path
         out_path: Path | None = args.output
         return _handle_scrub_trajectory(in_path, out_path)
+    if args.command == "vault-stats":
+        vault_path: Path = args.path
+        return _handle_vault_stats(vault_path)
     parser.print_help(sys.stderr)
     return 2

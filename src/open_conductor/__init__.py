@@ -41,10 +41,18 @@ from open_conductor.types import (
     TrajectoryRecord,
     TrajectoryStep,
 )
+from open_conductor.vault import (
+    AppendStatus,
+    TraceObserver,
+    TrajectoryVault,
+    VaultConflictError,
+    VaultStats,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "AppendStatus",
     "AttemptId",
     "CompactionConfig",
     "ContractError",
@@ -64,9 +72,13 @@ __all__ = [
     "SlotSpec",
     "StepKind",
     "TaskKey",
+    "TraceObserver",
     "TrajectoryRecord",
     "TrajectoryScrubResult",
     "TrajectoryStep",
+    "TrajectoryVault",
+    "VaultConflictError",
+    "VaultStats",
     "check_byom_hygiene",
     "load_contract_schema",
     "parse_harness_config",
