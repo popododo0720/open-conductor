@@ -132,7 +132,7 @@ def _route_param_key(key: str) -> tuple[HarnessPart, str]:
     for part in HarnessPart:
         prefix = f"part_{part.value}_"
         if key.startswith(prefix) and len(key) > len(prefix):
-            return part, key[len(prefix) :]
+            return part, key.removeprefix(prefix)
     return HarnessPart.ROUTING_POLICY, key
 
 

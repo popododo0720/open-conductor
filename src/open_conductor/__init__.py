@@ -143,6 +143,7 @@ __all__ = [
     "merge_and_prune_entries",
     "parse_harness_config",
     "parse_json_file",
+    "parse_knowledge_markdown",
     "parse_overlay_config",
     "parse_router_policy",
     "parse_trajectory_record",
