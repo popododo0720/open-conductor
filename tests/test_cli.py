@@ -157,3 +157,16 @@ class TestCli(unittest.TestCase):
             parsed_out = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertTrue(parsed_out["scrubbed"])
             self.assertNotIn(token, out_path.read_text(encoding="utf-8"))
+
+    def test_vault_stats_command(self) -> None:
+        sample = _valid_samples()[0][1]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            vault_path.write_text(json.dumps(sample) + "\n", encoding="utf-8")
+            proc = _run_cli("vault-stats", str(vault_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            stats = json.loads(proc.stdout)
+            self.assertEqual(stats["total_records"], 1)
+            self.assertEqual(stats["triple_filtered"], 1)
+            self.assertEqual(stats["roots"], 1)
+            self.assertEqual(stats["slots"], {"slot-primary": 1})

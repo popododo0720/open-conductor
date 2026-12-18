@@ -48,3 +48,6 @@ jobs:
 
       - name: Verify TLA+ specs with everystate
         run: ./scripts/verify-tla.sh
+
+      - name: Run trace conformance tests
+        run: PYTHONPATH=src python3 -m unittest tests/test_vault.py -v

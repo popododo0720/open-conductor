@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-BUNDLED_BUN="/var/lib/openbot/.config/OpenBot/provider-runtimes/bun/linux-x64/1.4.5/bin"
+BUNDLED_BUN="${HOME}/.config/OpenBot/provider-runtimes/bun/linux-x64/1.4.5/bin"
 if ! command -v bunx >/dev/null 2>&1 && [ -d "$BUNDLED_BUN" ]; then
     export PATH="$BUNDLED_BUN:$PATH"
 fi
