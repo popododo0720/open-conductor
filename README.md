@@ -43,6 +43,14 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `compact`: run idempotent daily sleep-time compaction on `PITFALLS.md` and `RUNBOOK.md`.
 - `replay-evolution`: execute $0 Dream-RSI offline replay and propose Harness^2 mutations.
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
+- `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault.
+- `run-cycle`: execute one end-to-end cycle (optional sync/import, 3x admission, overlay-gated UCB1 selection, sleep compaction, and $0 Dream-RSI evolution).
+
+## Running Without a Local Inference Server
+
+No local inference host or GPU is required to run Open-Conductor:
+- Omit unbound local slots (such as `slot-local`) in your deployment's `overlays/local/overlay.json` (excluded from git).
+- Pass `--overlay <path>` to `route-select` or `run-cycle`: Open-Conductor filters out unbound slots cleanly, keeps Vault ingest, 3x admission, daily sleep compaction, and $0 Dream-RSI evolution active, and skips local LoRA distillation until a local slot is bound.
 
 ## Documentation
 

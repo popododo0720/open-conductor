@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -22,7 +23,9 @@ from open_conductor.contracts import (
     write_text_atomic,
 )
 from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
-from open_conductor.factory_adapter import convert_factory_records
+from open_conductor.factory_adapter import FactoryConversionResult, convert_factory_records
+from open_conductor.factory_client import FactoryApiClient, FactoryClientConfig
+from open_conductor.pipeline import filter_policy_by_overlay, run_pipeline_cycle
 from open_conductor.router import UCB1Router
 from open_conductor.types import ContractError, PolicyId, SlotId, TaskKey
 from open_conductor.vault import AppendStatus, TrajectoryVault
@@ -82,6 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     route_parser.add_argument("policy_path", type=Path)
     route_parser.add_argument("--vault", type=Path, default=None)
+    route_parser.add_argument("--overlay", type=Path, default=None)
 
     compact_parser = subparsers.add_parser(
         "compact",
@@ -107,6 +111,36 @@ def _build_parser() -> argparse.ArgumentParser:
     factory_parser.add_argument("--policy-id", required=True)
     factory_parser.add_argument("--task-key", required=True)
     factory_parser.add_argument("--output", type=Path, default=None)
+
+    sync_parser = subparsers.add_parser(
+        "factory-sync",
+        help="Pull records from a live Factory API server into scrubbed JSONL or a Vault.",
+    )
+    sync_parser.add_argument("--server-url", type=str, default=None)
+    sync_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
+    sync_parser.add_argument("--slot-id", required=True)
+    sync_parser.add_argument("--policy-id", required=True)
+    sync_parser.add_argument("--task-key", required=True)
+    sync_parser.add_argument("--limit", type=int, default=100)
+    sync_parser.add_argument("--max-pages", type=int, default=20)
+    sync_parser.add_argument("--after", type=str, default=None)
+    sync_parser.add_argument("--output", type=Path, default=None)
+
+    cycle_parser = subparsers.add_parser(
+        "run-cycle",
+        help="Run one end-to-end routing, compaction, and Dream-RSI evolution cycle.",
+    )
+    cycle_parser.add_argument("policy_path", type=Path)
+    cycle_parser.add_argument("harness_config_path", type=Path)
+    cycle_parser.add_argument("vault_path", type=Path)
+    cycle_parser.add_argument("--repo-root", type=Path, required=True)
+    cycle_parser.add_argument("--overlay", type=Path, default=None)
+    cycle_parser.add_argument("--factory-records", type=Path, default=None)
+    cycle_parser.add_argument("--server-url", type=str, default=None)
+    cycle_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
+    cycle_parser.add_argument("--slot-id", type=str, default=None)
+    cycle_parser.add_argument("--task-key", type=str, default=None)
+    cycle_parser.add_argument("--now", type=str, default=None)
 
     return parser
 
@@ -176,10 +210,68 @@ def _handle_filter_vault(path: Path, output: Path | None) -> int:
     return 0
 
 
-def _handle_route_select(policy_path: Path, vault_path: Path | None) -> int:
+def _parse_rfc3339_now(raw_now: str | None) -> datetime:
+    if raw_now is None:
+        return datetime.now(UTC)
+    try:
+        return datetime.fromisoformat(raw_now)
+    except ValueError as exc:
+        raise ContractError("--now must be an RFC 3339 timestamp") from exc
+
+
+def _read_ndjson_records(path: Path) -> list[dict[str, object]]:
+    raw_text = path.read_text(encoding="utf-8")
+    raw_records: list[dict[str, object]] = []
+    for line_no, line in enumerate(raw_text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        loaded: object = json.loads(stripped)
+        if not isinstance(loaded, Mapping):
+            raise ContractError(f"{path}:{line_no}: expected JSON object")
+        item: dict[str, object] = {}
+        for key, value in loaded.items():
+            if not isinstance(key, str):
+                raise ContractError(f"{path}:{line_no}: keys must be strings")
+            item[key] = value
+        raw_records.append(item)
+    return raw_records
+
+
+def _write_converted_records(result: FactoryConversionResult, output: Path | None) -> None:
+    if output is not None:
+        vault = TrajectoryVault(output)
+        added = 0
+        for rec in result.records:
+            if vault.append(rec) is AppendStatus.ADDED:
+                added += 1
+        summary = {
+            "imported": len(result.records),
+            "added": added,
+            "skipped_deltas": result.skipped_deltas,
+            "deduplicated_events": result.deduplicated_events,
+            "fallback_triggers": [trig.value for trig in result.fallback_triggers],
+        }
+        print(json.dumps(summary))
+    else:
+        lines = [json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in result.records]
+        sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+
+
+def _handle_route_select(
+    policy_path: Path,
+    vault_path: Path | None,
+    overlay_path: Path | None = None,
+) -> int:
     try:
         policy = parse_router_policy(parse_json_file(policy_path))
-        router = UCB1Router(policy)
+        overlay = (
+            parse_overlay_config(parse_json_file(overlay_path))
+            if overlay_path is not None
+            else None
+        )
+        active_policy, skipped = filter_policy_by_overlay(policy, overlay)
+        router = UCB1Router(active_policy)
         if vault_path is not None:
             router.seed_from_records(TrajectoryVault(vault_path).load_all())
         decision = router.select_slot(now=datetime.now(UTC))
@@ -187,12 +279,14 @@ def _handle_route_select(policy_path: Path, vault_path: Path | None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    payload = {
+    payload: dict[str, object] = {
         "slot_id": str(decision.slot_id),
         "ucb_score": None if math.isinf(decision.ucb_score) else round(decision.ucb_score, 6),
         "used_fallback": decision.used_fallback,
         "reason": decision.reason,
     }
+    if overlay_path is not None:
+        payload["skipped_unbound_slots"] = [str(sid) for sid in skipped]
     print(json.dumps(payload, allow_nan=False))
     return 0
 
@@ -206,13 +300,7 @@ def _handle_compact(
     try:
         config = parse_harness_config(parse_json_file(config_path))
         records = TrajectoryVault(vault_path).load_all()
-        if raw_now is not None:
-            try:
-                now_dt = datetime.fromisoformat(raw_now)
-            except ValueError as exc:
-                raise ContractError("--now must be an RFC 3339 timestamp") from exc
-        else:
-            now_dt = datetime.now(UTC)
+        now_dt = _parse_rfc3339_now(raw_now)
         report = run_sleep_compaction(repo_root, config, records, now=now_dt)
     except (ContractError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -264,22 +352,7 @@ def _handle_factory_import(
     output: Path | None,
 ) -> int:
     try:
-        raw_text = records_path.read_text(encoding="utf-8")
-        raw_records: list[Mapping[str, object]] = []
-        for line_no, line in enumerate(raw_text.splitlines(), 1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            loaded: object = json.loads(stripped)
-            if not isinstance(loaded, Mapping):
-                raise ContractError(f"{records_path}:{line_no}: expected JSON object")
-            item: dict[str, object] = {}
-            for key, value in loaded.items():
-                if not isinstance(key, str):
-                    raise ContractError(f"{records_path}:{line_no}: keys must be strings")
-                item[key] = value
-            raw_records.append(item)
-
+        raw_records = _read_ndjson_records(records_path)
         if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
             raise ContractError("slot_id, policy_id, and task_key must be non-empty")
 
@@ -289,28 +362,124 @@ def _handle_factory_import(
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
         )
-        if output is not None:
-            vault = TrajectoryVault(output)
-            added = 0
-            for rec in result.records:
-                if vault.append(rec) is AppendStatus.ADDED:
-                    added += 1
-            summary = {
-                "imported": len(result.records),
-                "added": added,
-                "skipped_deltas": result.skipped_deltas,
-                "deduplicated_events": result.deduplicated_events,
-                "fallback_triggers": [trig.value for trig in result.fallback_triggers],
-            }
-            print(json.dumps(summary))
-        else:
-            lines = [
-                json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in result.records
-            ]
-            sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+        _write_converted_records(result, output)
     except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    return 0
+
+
+def _handle_factory_sync(
+    server_url: str | None,
+    token_env: str,
+    slot_id: str,
+    policy_id: str,
+    task_key: str,
+    limit: int,
+    max_pages: int,
+    after: str | None,
+    output: Path | None,
+) -> int:
+    try:
+        resolved_url = (
+            server_url if server_url is not None else os.environ.get("FACTORY_SERVER_URL")
+        )
+        if not resolved_url:
+            raise ContractError("server_url or FACTORY_SERVER_URL environment variable is required")
+        if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
+            raise ContractError("slot_id, policy_id, and task_key must be non-empty")
+
+        client = FactoryApiClient(
+            FactoryClientConfig(server_url=resolved_url, token_env=token_env or None)
+        )
+        raw_records = client.fetch_all_records(limit=limit, max_pages=max_pages, after=after)
+        result = convert_factory_records(
+            raw_records,
+            slot_id=SlotId(slot_id),
+            policy_id=PolicyId(policy_id),
+            task_key=TaskKey(task_key),
+        )
+        _write_converted_records(result, output)
+    except (ContractError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _handle_run_cycle(
+    policy_path: Path,
+    harness_config_path: Path,
+    vault_path: Path,
+    repo_root: Path,
+    overlay_path: Path | None,
+    factory_records_path: Path | None,
+    server_url: str | None,
+    token_env: str,
+    slot_id: str | None,
+    task_key: str | None,
+    raw_now: str | None,
+) -> int:
+    try:
+        if factory_records_path is not None and server_url is not None:
+            raise ContractError("cannot combine --factory-records and --server-url")
+        policy = parse_router_policy(parse_json_file(policy_path))
+        harness_config = parse_harness_config(parse_json_file(harness_config_path))
+        overlay = (
+            parse_overlay_config(parse_json_file(overlay_path))
+            if overlay_path is not None
+            else None
+        )
+        now_dt = _parse_rfc3339_now(raw_now)
+        raw_records: Sequence[Mapping[str, object]] = ()
+        if factory_records_path is not None:
+            raw_records = _read_ndjson_records(factory_records_path)
+        elif server_url is not None:
+            client = FactoryApiClient(
+                FactoryClientConfig(server_url=server_url, token_env=token_env or None)
+            )
+            raw_records = client.fetch_all_records()
+
+        ingest_slot: SlotId | None = None
+        if slot_id is not None:
+            if not slot_id.strip():
+                raise ContractError("--slot-id must be non-empty")
+            ingest_slot = SlotId(slot_id)
+        ingest_task: TaskKey | None = None
+        if task_key is not None:
+            if not task_key.strip():
+                raise ContractError("--task-key must be non-empty")
+            ingest_task = TaskKey(task_key)
+
+        report = run_pipeline_cycle(
+            policy,
+            harness_config,
+            vault_path,
+            repo_root,
+            overlay=overlay,
+            raw_factory_records=raw_records,
+            ingest_slot_id=ingest_slot,
+            ingest_task_key=ingest_task,
+            now=now_dt,
+        )
+    except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "imported_records": report.imported_records,
+        "vault_added": report.vault_added,
+        "vault_total": report.vault_total,
+        "admitted_count": report.admitted_count,
+        "active_slots": [str(sid) for sid in report.active_slots],
+        "skipped_unbound_slots": [str(sid) for sid in report.skipped_unbound_slots],
+        "selected_slot": str(report.selected_slot),
+        "route_reason": report.route_reason,
+        "compaction_files_written": list(report.compaction_files_written),
+        "replay_samples": report.replay_samples,
+        "evolution_proposals": report.evolution_proposals,
+        "distillation_ready": report.distillation_ready,
+    }
+    print(json.dumps(payload))
     return 0
 
 
@@ -335,7 +504,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "route-select":
         policy_path: Path = args.policy_path
         opt_vault: Path | None = args.vault
-        return _handle_route_select(policy_path, opt_vault)
+        opt_overlay: Path | None = args.overlay
+        return _handle_route_select(policy_path, opt_vault, opt_overlay)
     if args.command == "compact":
         cfg_path: Path = args.config_path
         v_path: Path = args.vault_path
@@ -352,5 +522,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         task_arg: str = args.task_key
         out_vault: Path | None = args.output
         return _handle_factory_import(rec_path, slot_arg, policy_arg, task_arg, out_vault)
+    if args.command == "factory-sync":
+        sync_url: str | None = args.server_url
+        sync_token_env: str = args.token_env
+        sync_slot: str = args.slot_id
+        sync_policy: str = args.policy_id
+        sync_task: str = args.task_key
+        sync_limit: int = args.limit
+        sync_pages: int = args.max_pages
+        sync_after: str | None = args.after
+        sync_output: Path | None = args.output
+        return _handle_factory_sync(
+            sync_url,
+            sync_token_env,
+            sync_slot,
+            sync_policy,
+            sync_task,
+            sync_limit,
+            sync_pages,
+            sync_after,
+            sync_output,
+        )
+    if args.command == "run-cycle":
+        c_policy: Path = args.policy_path
+        c_harness: Path = args.harness_config_path
+        c_vault: Path = args.vault_path
+        c_root: Path = args.repo_root
+        c_overlay: Path | None = args.overlay
+        c_records: Path | None = args.factory_records
+        c_url: str | None = args.server_url
+        c_token_env: str = args.token_env
+        c_slot: str | None = args.slot_id
+        c_task: str | None = args.task_key
+        c_now: str | None = args.now
+        return _handle_run_cycle(
+            c_policy,
+            c_harness,
+            c_vault,
+            c_root,
+            c_overlay,
+            c_records,
+            c_url,
+            c_token_env,
+            c_slot,
+            c_task,
+            c_now,
+        )
     parser.print_help(sys.stderr)
     return 2
