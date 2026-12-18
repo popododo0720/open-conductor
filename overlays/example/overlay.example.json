@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "overlay_id": "example-local",
+  "slots": {
+    "slot-primary": {
+      "endpoint_ref": "${CONDUCTOR_PRIMARY_ENDPOINT}",
+      "model_ref": "${CONDUCTOR_PRIMARY_MODEL}",
+      "api_key_env": "CONDUCTOR_PRIMARY_API_KEY",
+      "adapter": "http-chat-v1"
+    },
+    "slot-fast": {
+      "endpoint_ref": "${CONDUCTOR_FAST_ENDPOINT}",
+      "model_ref": "${CONDUCTOR_FAST_MODEL}",
+      "api_key_env": "CONDUCTOR_FAST_API_KEY",
+      "adapter": "http-chat-v1"
+    },
+    "slot-local": {
+      "endpoint_ref": "${CONDUCTOR_LOCAL_ENDPOINT}",
+      "model_ref": "${CONDUCTOR_LOCAL_MODEL}",
+      "api_key_env": null,
+      "adapter": "local-process-v1"
+    }
+  }
+}

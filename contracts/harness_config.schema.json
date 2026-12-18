@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/popododo0720/open-conductor/blob/main/contracts/harness_config.schema.json",
+  "title": "HarnessConfig",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "parts",
+    "compaction",
+    "evolution"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "parts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instructions",
+        "skills",
+        "tools",
+        "hooks",
+        "eval_gates",
+        "routing_policy",
+        "pitfalls",
+        "runbook"
+      ],
+      "properties": {
+        "instructions": { "type": "string", "minLength": 1 },
+        "skills": { "type": "string", "minLength": 1 },
+        "tools": { "type": "string", "minLength": 1 },
+        "hooks": { "type": "string", "minLength": 1 },
+        "eval_gates": { "type": "string", "minLength": 1 },
+        "routing_policy": { "type": "string", "minLength": 1 },
+        "pitfalls": { "type": "string", "minLength": 1 },
+        "runbook": { "type": "string", "minLength": 1 }
+      }
+    },
+    "compaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prune_after_days",
+        "pitfalls_file",
+        "runbook_file"
+      ],
+      "properties": {
+        "prune_after_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pitfalls_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runbook_file": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "evolution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "golden_min_pass_rate",
+        "holdout_min_pass_rate",
+        "max_regression_delta"
+      ],
+      "properties": {
+        "golden_min_pass_rate": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "holdout_min_pass_rate": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "max_regression_delta": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      }
+    }
+  }
+}
