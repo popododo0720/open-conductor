@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -12,6 +13,9 @@ from open_conductor.contracts import (
     parse_overlay_config,
     parse_router_policy,
     parse_trajectory_record,
+    scrub_trajectory_payload,
+    trajectory_to_dict,
+    write_text_atomic,
 )
 from open_conductor.types import ContractError
 
@@ -36,24 +40,25 @@ def _build_parser() -> argparse.ArgumentParser:
         version=f"open-conductor {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command")
+
     validate_parser = subparsers.add_parser(
         "validate-contract",
         help="Validate a JSON payload against a typed Open-Conductor contract.",
     )
     validate_parser.add_argument("kind", choices=sorted(_VALIDATORS))
     validate_parser.add_argument("path", type=Path)
+
+    scrub_parser = subparsers.add_parser(
+        "scrub-trajectory",
+        help="Scrub secrets and PII from a trajectory JSON file.",
+    )
+    scrub_parser.add_argument("path", type=Path)
+    scrub_parser.add_argument("--output", type=Path, default=None)
+
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command != "validate-contract":
-        parser.print_help(sys.stderr)
-        return 2
-
-    kind: str = args.kind
-    path: Path = args.path
+def _handle_validate_contract(kind: str, path: Path) -> int:
     validator = _VALIDATORS[kind]
     try:
         payload = parse_json_file(path)
@@ -61,6 +66,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ContractError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
     print(f"{kind}: valid ({path})")
     return 0
+
+
+def _handle_scrub_trajectory(path: Path, output: Path | None) -> int:
+    try:
+        payload = parse_json_file(path)
+        result = scrub_trajectory_payload(payload)
+        serialized = json.dumps(trajectory_to_dict(result.record), indent=2) + "\n"
+        if output is not None:
+            write_text_atomic(output, serialized)
+    except (ContractError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if output is not None:
+        print(f"scrubbed: {output} (findings={len(result.findings)})")
+    else:
+        sys.stdout.write(serialized)
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "validate-contract":
+        kind: str = args.kind
+        path: Path = args.path
+        return _handle_validate_contract(kind, path)
+    if args.command == "scrub-trajectory":
+        in_path: Path = args.path
+        out_path: Path | None = args.output
+        return _handle_scrub_trajectory(in_path, out_path)
+    parser.print_help(sys.stderr)
+    return 2
