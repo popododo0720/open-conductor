@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from open_conductor import __version__
@@ -18,6 +20,7 @@ from open_conductor.contracts import (
     trajectory_to_dict,
     write_text_atomic,
 )
+from open_conductor.router import UCB1Router
 from open_conductor.types import ContractError
 from open_conductor.vault import TrajectoryVault
 
@@ -69,6 +72,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     filter_parser.add_argument("path", type=Path)
     filter_parser.add_argument("--output", type=Path, default=None)
+
+    route_parser = subparsers.add_parser(
+        "route-select",
+        help="Select an abstract slot using UCB1 routing policy and optional vault history.",
+    )
+    route_parser.add_argument("policy_path", type=Path)
+    route_parser.add_argument("--vault", type=Path, default=None)
 
     return parser
 
@@ -138,6 +148,27 @@ def _handle_filter_vault(path: Path, output: Path | None) -> int:
     return 0
 
 
+def _handle_route_select(policy_path: Path, vault_path: Path | None) -> int:
+    try:
+        policy = parse_router_policy(parse_json_file(policy_path))
+        router = UCB1Router(policy)
+        if vault_path is not None:
+            router.seed_from_records(TrajectoryVault(vault_path).load_all())
+        decision = router.select_slot(now=datetime.now(UTC))
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "slot_id": str(decision.slot_id),
+        "ucb_score": None if math.isinf(decision.ucb_score) else round(decision.ucb_score, 6),
+        "used_fallback": decision.used_fallback,
+        "reason": decision.reason,
+    }
+    print(json.dumps(payload, allow_nan=False))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -156,5 +187,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         filter_in: Path = args.path
         filter_out: Path | None = args.output
         return _handle_filter_vault(filter_in, filter_out)
+    if args.command == "route-select":
+        policy_path: Path = args.policy_path
+        opt_vault: Path | None = args.vault
+        return _handle_route_select(policy_path, opt_vault)
     parser.print_help(sys.stderr)
     return 2
