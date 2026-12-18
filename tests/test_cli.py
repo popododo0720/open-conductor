@@ -5,8 +5,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -358,3 +361,148 @@ class TestCli(unittest.TestCase):
             exported_lines = stdout_proc.stdout.strip().splitlines()
             self.assertEqual(len(exported_lines), 1)
             self.assertEqual(json.loads(exported_lines[0])["attempt_id"], "tu_01.a1")
+
+    def test_factory_sync_and_run_cycle_commands(self) -> None:
+        _, base_policy, harness_cfg = (item[1] for item in _valid_samples())
+        multi_policy = dict(base_policy)
+        multi_policy["slots"] = [
+            {
+                "slot_id": "slot-primary",
+                "priority": 1,
+                "max_consecutive_failures": 3,
+                "cooldown_seconds": 60,
+                "rate_limit_backoff_seconds": 30,
+            },
+            {
+                "slot_id": "slot-local",
+                "priority": 2,
+                "max_consecutive_failures": 3,
+                "cooldown_seconds": 60,
+                "rate_limit_backoff_seconds": 30,
+            },
+        ]
+        multi_policy["fallback_order"] = ["slot-local", "slot-primary"]
+
+        overlay = {
+            "schema_version": "1.0",
+            "overlay_id": "vm-no-local",
+            "slots": {
+                "slot-primary": {
+                    "endpoint_ref": "${CONDUCTOR_PRIMARY_ENDPOINT}",
+                    "model_ref": "${CONDUCTOR_PRIMARY_MODEL}",
+                    "api_key_env": "CONDUCTOR_PRIMARY_API_KEY",
+                    "adapter": "http-chat-v1",
+                }
+            },
+        }
+
+        class _RecordsHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path != "/api/v1/records":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                after = parse_qs(parsed.query).get("after", [None])[0]
+                if after is None:
+                    payload = {
+                        "records": [
+                            {
+                                "id": "ev_01",
+                                "turn": "tu_01",
+                                "source": "adapter",
+                                "at": "2026-12-18T12:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            }
+                        ],
+                        "next_cursor": None,
+                    }
+                else:
+                    payload = {"records": [], "next_cursor": None}
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordsHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir) / "repo"
+                root.mkdir()
+                policy_path = Path(tmpdir) / "policy.json"
+                harness_path = Path(tmpdir) / "harness.json"
+                overlay_path = Path(tmpdir) / "overlay.json"
+                vault_path = Path(tmpdir) / "vault.jsonl"
+
+                policy_path.write_text(json.dumps(multi_policy), encoding="utf-8")
+                harness_path.write_text(json.dumps(harness_cfg), encoding="utf-8")
+                overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+
+                server_url = f"http://127.0.0.1:{server.server_port}"
+                sync_proc = _run_cli(
+                    "factory-sync",
+                    "--server-url",
+                    server_url,
+                    "--slot-id",
+                    "slot-primary",
+                    "--policy-id",
+                    "ucb1-v1",
+                    "--task-key",
+                    "factory/vm-test",
+                    "--output",
+                    str(vault_path),
+                )
+                self.assertEqual(sync_proc.returncode, 0, msg=sync_proc.stderr)
+                sync_summary = json.loads(sync_proc.stdout)
+                self.assertEqual(sync_summary["imported"], 1)
+                self.assertEqual(sync_summary["added"], 1)
+
+                route_proc = _run_cli(
+                    "route-select",
+                    str(policy_path),
+                    "--vault",
+                    str(vault_path),
+                    "--overlay",
+                    str(overlay_path),
+                )
+                self.assertEqual(route_proc.returncode, 0, msg=route_proc.stderr)
+                route_payload = json.loads(route_proc.stdout)
+                self.assertEqual(route_payload["slot_id"], "slot-primary")
+                self.assertEqual(route_payload["skipped_unbound_slots"], ["slot-local"])
+
+                cycle_proc = _run_cli(
+                    "run-cycle",
+                    str(policy_path),
+                    str(harness_path),
+                    str(vault_path),
+                    "--repo-root",
+                    str(root),
+                    "--overlay",
+                    str(overlay_path),
+                    "--server-url",
+                    server_url,
+                    "--task-key",
+                    "factory/vm-test",
+                    "--now",
+                    "2026-12-18T12:10:00Z",
+                )
+                self.assertEqual(cycle_proc.returncode, 0, msg=cycle_proc.stderr)
+                cycle_payload = json.loads(cycle_proc.stdout)
+                self.assertEqual(cycle_payload["imported_records"], 1)
+                self.assertEqual(cycle_payload["vault_added"], 0)
+                self.assertEqual(cycle_payload["vault_total"], 1)
+                self.assertEqual(cycle_payload["active_slots"], ["slot-primary"])
+                self.assertEqual(cycle_payload["skipped_unbound_slots"], ["slot-local"])
+                self.assertEqual(cycle_payload["selected_slot"], "slot-primary")
+                self.assertFalse(cycle_payload["distillation_ready"])
+        finally:
+            server.shutdown()
+            server.server_close()

@@ -59,8 +59,10 @@ Concurrent and stateful protocols are specified in TLA+ (`specs/*.tla`) and veri
 - `T05` (`specs/RouterFallback.tla`, 7101 distinct states): UCB1 slot selection, circuit-breaker open/half-open/closed transitions, and rate-limit fallback
 - `T08` (`specs/CanaryRollback.tla`, 58 distinct states): Conditional LoRA canary promotion and automated rollback safety
 
-## Factory Integration Alignment (`open_conductor.factory_adapter`)
+## Factory Integration Alignment (`open_conductor.factory_adapter`, `factory_client`, `pipeline`)
 
 - **Trajectory Import & Deduplication**: skips live-only `delta` stream frames, deduplicates adapter events by `ReplayKey=(agent, pod_run, seq)`, enforces stored `BlobRef` (`{blob, media_type, bytes}`) while rejecting unstored `blob_file` references, preserves multi-attempt `turn_id` retry chains, and scrubs secrets/PII before Vault admission.
+- **Live HTTP/SSE Bridge (`open_conductor.factory_client`)**: uses Python stdlib HTTP client to paginate `GET /api/v1/records` (respecting `limit <= 500` and 1 MiB page caps), parse `GET /api/v1/follow` SSE streams, and issue `PATCH /api/v1/agents/{id}` (`<= 64 KiB`, same-harness only) with scrubbed HTTP error details.
 - **Same-Harness `AgentPatch`**: `build_factory_agent_patch` builds strict `{model, instructions}` patch payloads only within a single harness and rejects cross-harness switches.
 - **Strict `factoryd` Projection**: `project_factoryd_harnesses` exports only `{image, adapter}` keys (without NUL bytes or empty executables) so Open-Conductor metadata stays outside strict `onlyKeys` harness validation.
+- **Overlay-Gated End-to-End Cycle (`open_conductor.pipeline`)**: `filter_policy_by_overlay` and `run_pipeline_cycle` filter routing slots to those bound in `OverlayConfig`, skipping absent local inference slots and local LoRA distillation cleanly while keeping ingestion, admission, compaction, and $0 offline Dream-RSI evolution active.
