@@ -204,3 +204,40 @@ class TestCli(unittest.TestCase):
             decision = json.loads(proc.stdout)
             self.assertEqual(decision["slot_id"], "slot-primary")
             self.assertFalse(decision["used_fallback"])
+
+    def test_compact_command(self) -> None:
+        sample_rec, _, harness_cfg = (item[1] for item in _valid_samples())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "repo"
+            repo_dir.mkdir()
+            cfg_path = Path(tmpdir) / "harness.json"
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            cfg_path.write_text(json.dumps(harness_cfg), encoding="utf-8")
+            vault_path.write_text(json.dumps(sample_rec) + "\n", encoding="utf-8")
+
+            proc = _run_cli(
+                "compact",
+                str(cfg_path),
+                str(vault_path),
+                "--repo-root",
+                str(repo_dir),
+                "--now",
+                "2026-12-18T12:00:00Z",
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["runbook_entries"], 1)
+            self.assertEqual(report["files_written"], ["PITFALLS.md", "RUNBOOK.md"])
+            self.assertTrue((repo_dir / "RUNBOOK.md").exists())
+
+            second = _run_cli(
+                "compact",
+                str(cfg_path),
+                str(vault_path),
+                "--repo-root",
+                str(repo_dir),
+                "--now",
+                "2026-12-18T12:00:00Z",
+            )
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertEqual(json.loads(second.stdout)["files_written"], [])

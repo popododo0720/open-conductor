@@ -10,6 +10,7 @@ from pathlib import Path
 
 from open_conductor import __version__
 from open_conductor.admission import filter_admitted_records
+from open_conductor.compaction import run_sleep_compaction
 from open_conductor.contracts import (
     parse_harness_config,
     parse_json_file,
@@ -79,6 +80,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     route_parser.add_argument("policy_path", type=Path)
     route_parser.add_argument("--vault", type=Path, default=None)
+
+    compact_parser = subparsers.add_parser(
+        "compact",
+        help="Run idempotent daily sleep-time compaction on PITFALLS and RUNBOOK files.",
+    )
+    compact_parser.add_argument("config_path", type=Path)
+    compact_parser.add_argument("vault_path", type=Path)
+    compact_parser.add_argument("--repo-root", type=Path, required=True)
+    compact_parser.add_argument("--now", type=str, default=None)
 
     return parser
 
@@ -169,6 +179,39 @@ def _handle_route_select(policy_path: Path, vault_path: Path | None) -> int:
     return 0
 
 
+def _handle_compact(
+    config_path: Path,
+    vault_path: Path,
+    repo_root: Path,
+    raw_now: str | None,
+) -> int:
+    try:
+        config = parse_harness_config(parse_json_file(config_path))
+        records = TrajectoryVault(vault_path).load_all()
+        if raw_now is not None:
+            try:
+                now_dt = datetime.fromisoformat(raw_now)
+            except ValueError as exc:
+                raise ContractError("--now must be an RFC 3339 timestamp") from exc
+        else:
+            now_dt = datetime.now(UTC)
+        report = run_sleep_compaction(repo_root, config, records, now=now_dt)
+    except (ContractError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "pruned_count": report.pruned_count,
+        "retained_count": report.retained_count,
+        "pitfalls_entries": report.pitfalls_entries,
+        "runbook_entries": report.runbook_entries,
+        "touched_parts": [part.value for part in report.touched_parts],
+        "files_written": list(report.files_written),
+    }
+    print(json.dumps(payload))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -191,5 +234,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_path: Path = args.policy_path
         opt_vault: Path | None = args.vault
         return _handle_route_select(policy_path, opt_vault)
+    if args.command == "compact":
+        cfg_path: Path = args.config_path
+        v_path: Path = args.vault_path
+        root_path: Path = args.repo_root
+        raw_now: str | None = args.now
+        return _handle_compact(cfg_path, v_path, root_path, raw_now)
     parser.print_help(sys.stderr)
     return 2
