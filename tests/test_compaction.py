@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from open_conductor import (
+    ContractError,
+    HarnessConfig,
+    HarnessPart,
+    TrajectoryRecord,
+    parse_harness_config,
+    parse_knowledge_markdown,
+    parse_trajectory_record,
+    run_sleep_compaction,
+)
+
+
+def _harness_config(*, prune_after_days: int = 30) -> HarnessConfig:
+    return parse_harness_config(
+        {
+            "schema_version": "1.0",
+            "parts": {
+                "instructions": "AGENTS.md",
+                "skills": ".agents/skills",
+                "tools": "harness/tools.json",
+                "hooks": "harness/hooks.json",
+                "eval_gates": "harness/eval_gates.json",
+                "routing_policy": "harness/routing_policy.json",
+                "pitfalls": "PITFALLS.md",
+                "runbook": "RUNBOOK.md",
+            },
+            "compaction": {
+                "prune_after_days": prune_after_days,
+                "pitfalls_file": "PITFALLS.md",
+                "runbook_file": "RUNBOOK.md",
+            },
+            "evolution": {
+                "golden_min_pass_rate": 0.95,
+                "holdout_min_pass_rate": 0.9,
+                "max_regression_delta": 0.02,
+            },
+        }
+    )
+
+
+def _record(
+    attempt_id: str,
+    *,
+    task_key: str,
+    outcome: str,
+    created_at: datetime,
+    scrubbed: bool = True,
+    admitted: bool = True,
+) -> TrajectoryRecord:
+    return parse_trajectory_record(
+        {
+            "schema_version": "1.0",
+            "attempt_id": attempt_id,
+            "parent_attempt_id": None,
+            "run_id": f"run-{attempt_id}",
+            "task_key": task_key,
+            "slot_id": "slot-primary",
+            "policy_id": "ucb1-v1",
+            "policy_params": {"exploration_c": 1.4},
+            "eval_score": 0.92 if outcome == "success" else 0.1,
+            "sealed_eval_passed": admitted,
+            "pr_merged": admitted,
+            "incident_free_24h": admitted,
+            "scrubbed": scrubbed,
+            "outcome": outcome,
+            "created_at": created_at.isoformat().replace("+00:00", "Z"),
+            "steps": [
+                {
+                    "step_index": 0,
+                    "kind": "verify",
+                    "ok": outcome == "success",
+                    "latency_ms": 100,
+                    "token_count": 50,
+                }
+            ],
+        }
+    )
+
+
+class TestCompaction(unittest.TestCase):
+    def test_sleep_compaction_prunes_30d_and_is_idempotent(self) -> None:
+        now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+        stale_31d = _record(
+            "att-old",
+            task_key="repo/stale-task",
+            outcome="failure",
+            created_at=now - timedelta(days=31),
+        )
+        fresh_29d = _record(
+            "att-29d",
+            task_key="repo/fresh-pitfall",
+            outcome="timeout",
+            created_at=now - timedelta(days=29),
+        )
+        good_run = _record(
+            "att-good",
+            task_key="repo/good-task",
+            outcome="success",
+            created_at=now - timedelta(days=1),
+            admitted=True,
+        )
+        unscrubbed = _record(
+            "att-dirty",
+            task_key="repo/dirty",
+            outcome="failure",
+            created_at=now,
+            scrubbed=False,
+        )
+        unadmitted_success = _record(
+            "att-unadmitted",
+            task_key="repo/pending",
+            outcome="success",
+            created_at=now,
+            admitted=False,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cfg = _harness_config(prune_after_days=30)
+
+            first = run_sleep_compaction(
+                root,
+                cfg,
+                (stale_31d, fresh_29d, good_run, unscrubbed, unadmitted_success),
+                now=now,
+            )
+            self.assertEqual(first.pruned_count, 1)
+            self.assertEqual(first.pitfalls_entries, 1)
+            self.assertEqual(first.runbook_entries, 1)
+            self.assertEqual(first.retained_count, 2)
+            self.assertEqual(set(first.touched_parts), {HarnessPart.PITFALLS, HarnessPart.RUNBOOK})
+            self.assertEqual(set(first.files_written), {"PITFALLS.md", "RUNBOOK.md"})
+
+            pitfalls_bytes = (root / "PITFALLS.md").read_bytes()
+            runbook_bytes = (root / "RUNBOOK.md").read_bytes()
+            self.assertEqual(len(parse_knowledge_markdown(pitfalls_bytes.decode("utf-8"))), 1)
+            self.assertEqual(len(parse_knowledge_markdown(runbook_bytes.decode("utf-8"))), 1)
+
+            second = run_sleep_compaction(
+                root,
+                cfg,
+                (stale_31d, fresh_29d, good_run, unscrubbed, unadmitted_success),
+                now=now,
+            )
+            self.assertEqual(second.files_written, ())
+            self.assertEqual(second.touched_parts, ())
+            self.assertEqual((root / "PITFALLS.md").read_bytes(), pitfalls_bytes)
+            self.assertEqual((root / "RUNBOOK.md").read_bytes(), runbook_bytes)
+
+            refreshed = _record(
+                "att-refresh",
+                task_key="repo/fresh-pitfall",
+                outcome="timeout",
+                created_at=now,
+            )
+            third = run_sleep_compaction(root, cfg, (refreshed,), now=now + timedelta(days=5))
+            self.assertEqual(third.pruned_count, 0)
+            self.assertEqual(third.pitfalls_entries, 1)
+            parsed = parse_knowledge_markdown((root / "PITFALLS.md").read_text(encoding="utf-8"))
+            self.assertEqual(len(parsed[0].source_attempts), 2)
+
+    def test_symlink_escape_is_rejected(self) -> None:
+        now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmpdir)
+            escape_target = Path(outside) / "escape.md"
+            escape_target.write_text("outside", encoding="utf-8")
+            (root / "PITFALLS.md").symlink_to(escape_target)
+            with self.assertRaises(ContractError):
+                run_sleep_compaction(root, _harness_config(), (), now=now)
