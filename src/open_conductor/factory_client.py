@@ -211,10 +211,10 @@ class FactoryApiClient:
             with urllib.request.urlopen(
                 request, timeout=self._config.timeout_seconds
             ) as response:
-                body = response.read(FACTORY_MAX_PAGE_BYTES + 1)
+                body = bytes(response.read(FACTORY_MAX_PAGE_BYTES + 1))
         except urllib.error.HTTPError as exc:
             with contextlib.closing(exc):
-                detail = self._scrub_error_detail(exc.read(512))
+                detail = self._scrub_error_detail(bytes(exc.read(512)))
             raise ContractError(f"factory GET /api/v1/records HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise ContractError(f"factory GET /api/v1/records failed: {exc}") from exc
@@ -278,10 +278,10 @@ class FactoryApiClient:
             with urllib.request.urlopen(
                 request, timeout=self._config.timeout_seconds
             ) as response:
-                raw_response = response.read(FACTORY_MAX_PAGE_BYTES + 1)
+                raw_response = bytes(response.read(FACTORY_MAX_PAGE_BYTES + 1))
         except urllib.error.HTTPError as exc:
             with contextlib.closing(exc):
-                detail = self._scrub_error_detail(exc.read(512))
+                detail = self._scrub_error_detail(bytes(exc.read(512)))
             raise ContractError(
                 f"factory PATCH /api/v1/agents/{safe_id} HTTP {exc.code}: {detail}"
             ) from exc

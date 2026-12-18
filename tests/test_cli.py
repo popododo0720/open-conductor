@@ -406,7 +406,9 @@ class TestCli(unittest.TestCase):
                     self.send_response(404)
                     self.end_headers()
                     return
-                after = parse_qs(parsed.query).get("after", [None])[0]
+                after_vals = parse_qs(parsed.query).get("after")
+                after = after_vals[0] if after_vals else None
+                payload: dict[str, object]
                 if after is None:
                     payload = {
                         "records": [

@@ -41,7 +41,8 @@ def _make_handler(
             parsed = urlsplit(self.path)
             if parsed.path == "/api/v1/records":
                 params = parse_qs(parsed.query)
-                after = params.get("after", [None])[0]
+                after_vals = params.get("after")
+                after = after_vals[0] if after_vals else None
                 if after == "oversized":
                     payload = b"{" + b'"records":[]' + b" " * (FACTORY_MAX_PAGE_BYTES + 32) + b"}"
                     self.send_response(200)
@@ -50,6 +51,7 @@ def _make_handler(
                     self.end_headers()
                     self.wfile.write(payload)
                     return
+                body: dict[str, object]
                 if after is None:
                     body = {
                         "records": [
@@ -105,11 +107,15 @@ def _make_handler(
 
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
-            loaded = json.loads(raw.decode("utf-8"))
-            state.patch_bodies.append(loaded)
-            reply = json.dumps({"ok": True, "agent": "ag_01", "model": loaded["model"]}).encode(
-                "utf-8"
-            )
+            raw_loaded: object = json.loads(raw.decode("utf-8"))
+            assert isinstance(raw_loaded, dict)
+            patch_dict: dict[str, object] = {
+                str(key): value for key, value in raw_loaded.items()
+            }
+            state.patch_bodies.append(patch_dict)
+            reply = json.dumps(
+                {"ok": True, "agent": "ag_01", "model": patch_dict["model"]}
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(reply)))
