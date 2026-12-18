@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 from open_conductor.contracts import (
+    TrajectoryScrubResult,
     load_contract_schema,
     parse_harness_config,
     parse_json_file,
     parse_overlay_config,
     parse_router_policy,
     parse_trajectory_record,
+    scrub_trajectory_payload,
+    trajectory_to_dict,
     validate_public_hygiene,
+    write_text_atomic,
+)
+from open_conductor.scrubber import (
+    RedactionFinding,
+    ScrubResult,
+    check_byom_hygiene,
+    scrub_mapping,
+    scrub_text,
 )
 from open_conductor.types import (
     AttemptId,
@@ -45,19 +56,28 @@ __all__ = [
     "OverlayConfig",
     "PolicyId",
     "PolicyParamValue",
+    "RedactionFinding",
     "RouterPolicy",
     "RunId",
+    "ScrubResult",
     "SlotId",
     "SlotSpec",
     "StepKind",
     "TaskKey",
     "TrajectoryRecord",
+    "TrajectoryScrubResult",
     "TrajectoryStep",
+    "check_byom_hygiene",
     "load_contract_schema",
     "parse_harness_config",
     "parse_json_file",
     "parse_overlay_config",
     "parse_router_policy",
     "parse_trajectory_record",
+    "scrub_mapping",
+    "scrub_text",
+    "scrub_trajectory_payload",
+    "trajectory_to_dict",
     "validate_public_hygiene",
+    "write_text_atomic",
 ]

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
-import ipaddress
+import contextlib
 import json
 import math
+import os
 import re
+import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from urllib.parse import urlsplit
 
+from open_conductor.scrubber import RedactionFinding, check_byom_hygiene, scrub_mapping
 from open_conductor.types import (
     AttemptId,
     CompactionConfig,
@@ -37,18 +40,6 @@ SCHEMA_VERSION = "1.0"
 _SLOT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _ENV_REF_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]{1,63}\}$")
-_IPV4_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
-_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
-
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
-    ("github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("api-key-prefix", re.compile(r"\b[sr]k-[A-Za-z0-9_-]{16,}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
-    ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
-    ("bearer-token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{16,}")),
-)
 
 _TRAJECTORY_KEYS = frozenset(
     {
@@ -93,64 +84,19 @@ _OVERLAY_KEYS = frozenset({"schema_version", "overlay_id", "slots"})
 _OVERLAY_SLOT_KEYS = frozenset({"endpoint_ref", "model_ref", "api_key_env", "adapter"})
 
 
-def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_unspecified
-        or addr.is_multicast
-    )
-
-
-def _check_string_hygiene(text: str, *, field: str) -> None:
-    for label, pattern in _SECRET_PATTERNS:
-        if pattern.search(text) is not None:
-            raise ContractError(f"{field}: potential {label} literal detected")
-
-    for ip_match in _IPV4_RE.finditer(text):
-        try:
-            addr = ipaddress.ip_address(ip_match.group(0))
-        except ValueError:
-            continue
-        if _is_non_public_ip(addr):
-            raise ContractError(f"{field}: non-public IP literal detected")
-
-    for url_match in _URL_RE.finditer(text):
-        parsed = urlsplit(url_match.group(0))
-        if parsed.username is not None or parsed.password is not None:
-            raise ContractError(f"{field}: inline URL credentials are not allowed")
-        hostname = parsed.hostname
-        if hostname is None:
-            continue
-        lowered = hostname.lower()
-        if lowered == "localhost" or lowered.endswith(".local"):
-            raise ContractError(f"{field}: local hostname detected in URL")
-        try:
-            host_ip = ipaddress.ip_address(hostname)
-        except ValueError:
-            continue
-        if _is_non_public_ip(host_ip):
-            raise ContractError(f"{field}: non-public IP host detected in URL")
+@dataclass(frozen=True, slots=True)
+class TrajectoryScrubResult:
+    record: TrajectoryRecord
+    findings: tuple[RedactionFinding, ...]
+    changed: bool
 
 
 def validate_public_hygiene(value: object, *, field: str = "payload") -> None:
     """Reject secrets, inline URL credentials, local hostnames, and non-public IP literals."""
-    if isinstance(value, str):
-        _check_string_hygiene(value, field=field)
-        return
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if isinstance(key, str):
-                _check_string_hygiene(key, field=f"{field}.<key>")
-                validate_public_hygiene(item, field=f"{field}.{key}")
-            else:
-                validate_public_hygiene(item, field=field)
-        return
-    if isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-        for idx, item in enumerate(value):
-            validate_public_hygiene(item, field=f"{field}[{idx}]")
+    findings = check_byom_hygiene(value, field=field)
+    if findings:
+        first = findings[0]
+        raise ContractError(f"{first.field}: {first.category} detected ({first.count})")
 
 
 def _require_mapping(value: object, field: str) -> Mapping[str, object]:
@@ -564,3 +510,70 @@ def load_contract_schema(name: str, *, contracts_dir: Path | None = None) -> dic
     )
     schema_path = base_dir / f"{name}.schema.json"
     return parse_json_file(schema_path)
+
+
+def trajectory_to_dict(record: TrajectoryRecord) -> dict[str, object]:
+    """Serialize an immutable TrajectoryRecord to a JSON-compatible dictionary."""
+    created = record.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return {
+        "schema_version": record.schema_version,
+        "attempt_id": str(record.attempt_id),
+        "parent_attempt_id": (
+            str(record.parent_attempt_id) if record.parent_attempt_id is not None else None
+        ),
+        "run_id": str(record.run_id),
+        "task_key": str(record.task_key),
+        "slot_id": str(record.slot_id),
+        "policy_id": str(record.policy_id),
+        "policy_params": dict(record.policy_params),
+        "eval_score": record.eval_score,
+        "sealed_eval_passed": record.sealed_eval_passed,
+        "pr_merged": record.pr_merged,
+        "incident_free_24h": record.incident_free_24h,
+        "scrubbed": record.scrubbed,
+        "outcome": record.outcome.value,
+        "created_at": created,
+        "steps": [
+            {
+                "step_index": step.step_index,
+                "kind": step.kind.value,
+                "ok": step.ok,
+                "latency_ms": step.latency_ms,
+                "token_count": step.token_count,
+            }
+            for step in record.steps
+        ],
+    }
+
+
+def scrub_trajectory_payload(raw: Mapping[str, object]) -> TrajectoryScrubResult:
+    """Scrub secrets and PII from a raw trajectory payload, then parse and validate it."""
+    data = _require_mapping(raw, "trajectory")
+    result = scrub_mapping(data, field="trajectory")
+    scrubbed_map = _require_mapping(result.value, "trajectory")
+    mutable = dict(scrubbed_map)
+    changed = result.changed
+    if "scrubbed" in mutable:
+        raw_scrubbed = _require_bool(mutable["scrubbed"], "trajectory.scrubbed")
+        if not raw_scrubbed:
+            mutable["scrubbed"] = True
+            changed = True
+    record = parse_trajectory_record(mutable)
+    return TrajectoryScrubResult(record=record, findings=result.findings, changed=changed)
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a temporary file in the target directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise

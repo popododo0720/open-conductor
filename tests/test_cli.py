@@ -126,3 +126,34 @@ class TestCli(unittest.TestCase):
     def test_no_subcommand_returns_exit_2(self) -> None:
         proc = _run_cli()
         self.assertEqual(proc.returncode, 2)
+
+    def test_scrub_trajectory_stdout_and_atomic_output(self) -> None:
+        token = "sk-" + "d" * 24
+        dirty = dict(_valid_samples()[0][1])
+        dirty["task_key"] = f"repo/fix token {token} mail a@example.com"
+        dirty["scrubbed"] = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = Path(tmpdir) / "dirty.json"
+            out_path = Path(tmpdir) / "nested" / "clean.json"
+            src_path.write_text(json.dumps(dirty), encoding="utf-8")
+
+            stdout_proc = _run_cli("scrub-trajectory", str(src_path))
+            self.assertEqual(stdout_proc.returncode, 0, msg=stdout_proc.stderr)
+            parsed_stdout = json.loads(stdout_proc.stdout)
+            self.assertTrue(parsed_stdout["scrubbed"])
+            self.assertNotIn(token, stdout_proc.stdout)
+            self.assertNotIn("a@example.com", stdout_proc.stdout)
+
+            file_proc = _run_cli(
+                "scrub-trajectory",
+                str(src_path),
+                "--output",
+                str(out_path),
+            )
+            self.assertEqual(file_proc.returncode, 0, msg=file_proc.stderr)
+            self.assertIn("scrubbed:", file_proc.stdout)
+            self.assertTrue(out_path.exists())
+            parsed_out = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(parsed_out["scrubbed"])
+            self.assertNotIn(token, out_path.read_text(encoding="utf-8"))

@@ -48,5 +48,5 @@ if command -v mypy >/dev/null 2>&1; then
 fi
 
 if [ -d specs ] && find specs -name '*.tla' | grep -q .; then
-    bunx everystate@0.4.6 -workers auto specs/*.tla
+    ./scripts/verify-tla.sh
 fi
