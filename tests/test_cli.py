@@ -189,3 +189,18 @@ class TestCli(unittest.TestCase):
             lines = out_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             self.assertEqual(json.loads(lines[0])["attempt_id"], "att-001")
+
+    def test_route_select_command(self) -> None:
+        _, router_policy, _ = (item[1] for item in _valid_samples())
+        sample_rec = _valid_samples()[0][1]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = Path(tmpdir) / "policy.json"
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            policy_path.write_text(json.dumps(router_policy), encoding="utf-8")
+            vault_path.write_text(json.dumps(sample_rec) + "\n", encoding="utf-8")
+
+            proc = _run_cli("route-select", str(policy_path), "--vault", str(vault_path))
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            decision = json.loads(proc.stdout)
+            self.assertEqual(decision["slot_id"], "slot-primary")
+            self.assertFalse(decision["used_fallback"])
