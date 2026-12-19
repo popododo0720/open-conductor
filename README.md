@@ -45,6 +45,16 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
 - `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault.
 - `run-cycle`: execute one end-to-end cycle (optional sync/import, 3x admission, overlay-gated UCB1 selection, sleep compaction, and $0 Dream-RSI evolution).
+- `adapters list|inspect|check|export-factory`: discover, inspect, validate env readiness (without printing secrets), and export enabled slots to strict `factoryd` `{image, adapter}` harness entries.
+
+## Pluggable Agent Adapter Architecture
+
+All agent integrations sit behind the `AgentAdapter` protocol and `AdapterRegistry` (`open_conductor.adapters`), so newer agent backends can be dropped in or swapped without changing core routing or evolution code:
+
+- **Default built-in adapters**: `codex-cli-v1`, `antigravity-cli-v1`, `opencode-cli-v1`, `pi-sdk-v1`, `http-chat-v1`, and `local-process-v1`.
+- **Isolated optional adapter**: `claude-cli-v1` lives in `open_conductor.adapters.optional_claude` (`optional_separate: true`) and is excluded by default unless loaded with `--include-optional` or `--allow-plugin-refs`.
+- **Dynamic plugins**: register drop-in adapters via Python entry points (`open_conductor.adapters`), `*.adapter.json` manifests (`--plugin-dir`), or `AdapterRegistry.swap(...)` for atomic replacement.
+- **Multi-agent example**: see `overlays/example/multi-agent.overlay.example.json` (with `slot-claude` disabled by default).
 
 ## Running Without a Local Inference Server
 

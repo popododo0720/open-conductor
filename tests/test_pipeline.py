@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 
+from open_conductor.adapters import create_default_registry
 from open_conductor.pipeline import filter_policy_by_overlay, run_pipeline_cycle
 from open_conductor.types import (
     CompactionConfig,
@@ -268,3 +269,96 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(second_report.vault_added, 0)
             self.assertEqual(second_report.compaction_files_written, ())
             self.assertFalse(second_report.distillation_ready)
+
+    def test_multi_agent_cycle_skips_disabled_claude_slot(self) -> None:
+        policy = RouterPolicy(
+            schema_version="1.0",
+            policy_id=PolicyId("ucb1-multi"),
+            exploration_c=1.0,
+            slots=(
+                SlotSpec(SlotId("slot-codex"), 1, 3, 60, 30),
+                SlotSpec(SlotId("slot-antigravity"), 2, 3, 60, 30),
+                SlotSpec(SlotId("slot-pi"), 3, 3, 60, 30),
+                SlotSpec(SlotId("slot-claude"), 4, 3, 60, 30),
+            ),
+            fallback_order=(
+                SlotId("slot-claude"),
+                SlotId("slot-codex"),
+                SlotId("slot-antigravity"),
+                SlotId("slot-pi"),
+            ),
+        )
+        overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="multi-no-claude",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-codex"): LocalSlotBinding(
+                        endpoint_ref="cli://codex",
+                        model_ref="${CONDUCTOR_CODEX_MODEL}",
+                        api_key_env=None,
+                        adapter="codex-cli-v1",
+                        enabled=True,
+                        harness_name="codex",
+                    ),
+                    SlotId("slot-antigravity"): LocalSlotBinding(
+                        endpoint_ref="cli://antigravity",
+                        model_ref="${CONDUCTOR_AGY_MODEL}",
+                        api_key_env=None,
+                        adapter="antigravity-cli-v1",
+                        enabled=True,
+                        harness_name="agy",
+                    ),
+                    SlotId("slot-pi"): LocalSlotBinding(
+                        endpoint_ref="${CONDUCTOR_PI_ENDPOINT}",
+                        model_ref="${CONDUCTOR_PI_MODEL}",
+                        api_key_env="CONDUCTOR_PI_API_KEY",
+                        adapter="pi-sdk-v1",
+                        enabled=True,
+                        harness_name="pi",
+                    ),
+                    SlotId("slot-claude"): LocalSlotBinding(
+                        endpoint_ref="cli://claude",
+                        model_ref="${CONDUCTOR_CLAUDE_MODEL}",
+                        api_key_env=None,
+                        adapter="claude-cli-v1",
+                        enabled=False,
+                        harness_name="claude",
+                    ),
+                }
+            ),
+        )
+        reg = create_default_registry(discover_entry_points=False)
+        filtered, skipped = filter_policy_by_overlay(policy, overlay, registry=reg)
+        self.assertEqual(skipped, (SlotId("slot-claude"),))
+        self.assertEqual(
+            filtered.fallback_order,
+            (SlotId("slot-codex"), SlotId("slot-antigravity"), SlotId("slot-pi")),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            report = run_pipeline_cycle(
+                policy,
+                _harness_config(),
+                Path(tmpdir) / "vault.jsonl",
+                root,
+                overlay=overlay,
+                registry=reg,
+                raw_factory_records=[
+                    {
+                        "id": "ev_multi_1",
+                        "turn": "tu_multi_1",
+                        "source": "adapter",
+                        "at": "2026-12-19T10:00:00Z",
+                        "type": "turn_end",
+                        "payload": {"outcome": "completed"},
+                    }
+                ],
+                ingest_slot_id=SlotId("slot-codex"),
+                now=datetime(2026, 12, 19, 10, 5, 0, tzinfo=UTC),
+            )
+            self.assertEqual(report.imported_records, 1)
+            self.assertEqual(report.skipped_unbound_slots, (SlotId("slot-claude"),))
+            self.assertNotEqual(report.selected_slot, SlotId("slot-claude"))

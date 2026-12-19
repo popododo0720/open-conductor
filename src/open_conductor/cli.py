@@ -10,9 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from open_conductor import __version__
+from open_conductor.adapters import create_default_registry
 from open_conductor.admission import filter_admitted_records
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.contracts import (
+    parse_adapter_plugin_manifest,
     parse_harness_config,
     parse_json_file,
     parse_overlay_config,
@@ -27,7 +29,7 @@ from open_conductor.factory_adapter import FactoryConversionResult, convert_fact
 from open_conductor.factory_client import FactoryApiClient, FactoryClientConfig
 from open_conductor.pipeline import filter_policy_by_overlay, run_pipeline_cycle
 from open_conductor.router import UCB1Router
-from open_conductor.types import ContractError, PolicyId, SlotId, TaskKey
+from open_conductor.types import AdapterHealthStatus, ContractError, PolicyId, SlotId, TaskKey
 from open_conductor.vault import AppendStatus, TrajectoryVault
 
 ValidatorFn = Callable[[Mapping[str, object]], object]
@@ -37,6 +39,7 @@ _VALIDATORS: dict[str, ValidatorFn] = {
     "router-policy": parse_router_policy,
     "harness-config": parse_harness_config,
     "overlay": parse_overlay_config,
+    "adapter-plugin": parse_adapter_plugin_manifest,
 }
 
 
@@ -86,6 +89,9 @@ def _build_parser() -> argparse.ArgumentParser:
     route_parser.add_argument("policy_path", type=Path)
     route_parser.add_argument("--vault", type=Path, default=None)
     route_parser.add_argument("--overlay", type=Path, default=None)
+    route_parser.add_argument("--plugin-dir", type=Path, default=None)
+    route_parser.add_argument("--include-optional", action="store_true")
+    route_parser.add_argument("--allow-plugin-refs", action="store_true")
 
     compact_parser = subparsers.add_parser(
         "compact",
@@ -141,6 +147,49 @@ def _build_parser() -> argparse.ArgumentParser:
     cycle_parser.add_argument("--slot-id", type=str, default=None)
     cycle_parser.add_argument("--task-key", type=str, default=None)
     cycle_parser.add_argument("--now", type=str, default=None)
+    cycle_parser.add_argument("--plugin-dir", type=Path, default=None)
+    cycle_parser.add_argument("--include-optional", action="store_true")
+    cycle_parser.add_argument("--allow-plugin-refs", action="store_true")
+
+    adapters_parser = subparsers.add_parser(
+        "adapters",
+        help="List, inspect, check, and export pluggable agent adapter plugins.",
+    )
+    adapters_sub = adapters_parser.add_subparsers(dest="adapters_command")
+
+    adapters_list = adapters_sub.add_parser(
+        "list",
+        help="List registered adapter plugins.",
+    )
+    adapters_list.add_argument("--include-optional", action="store_true")
+    adapters_list.add_argument("--plugin-dir", type=Path, default=None)
+
+    adapters_inspect = adapters_sub.add_parser(
+        "inspect",
+        help="Print metadata descriptor for a single adapter plugin.",
+    )
+    adapters_inspect.add_argument("adapter_id", type=str)
+    adapters_inspect.add_argument("--include-optional", action="store_true")
+    adapters_inspect.add_argument("--plugin-dir", type=Path, default=None)
+
+    adapters_check = adapters_sub.add_parser(
+        "check",
+        help="Check overlay slot bindings and environment readiness without exposing secrets.",
+    )
+    adapters_check.add_argument("overlay_path", type=Path)
+    adapters_check.add_argument("--include-optional", action="store_true")
+    adapters_check.add_argument("--plugin-dir", type=Path, default=None)
+    adapters_check.add_argument("--allow-plugin-refs", action="store_true")
+    adapters_check.add_argument("--strict", action="store_true")
+
+    adapters_export = adapters_sub.add_parser(
+        "export-factory",
+        help="Export enabled overlay bindings as strict factoryd {image, adapter} harnesses.",
+    )
+    adapters_export.add_argument("overlay_path", type=Path)
+    adapters_export.add_argument("--include-optional", action="store_true")
+    adapters_export.add_argument("--plugin-dir", type=Path, default=None)
+    adapters_export.add_argument("--allow-plugin-refs", action="store_true")
 
     return parser
 
@@ -262,6 +311,9 @@ def _handle_route_select(
     policy_path: Path,
     vault_path: Path | None,
     overlay_path: Path | None = None,
+    plugin_dir: Path | None = None,
+    include_optional: bool = False,
+    allow_plugin_refs: bool = False,
 ) -> int:
     try:
         policy = parse_router_policy(parse_json_file(policy_path))
@@ -270,7 +322,20 @@ def _handle_route_select(
             if overlay_path is not None
             else None
         )
-        active_policy, skipped = filter_policy_by_overlay(policy, overlay)
+        registry = (
+            create_default_registry(
+                include_optional=include_optional,
+                plugin_dir=plugin_dir,
+            )
+            if overlay is not None
+            else None
+        )
+        active_policy, skipped = filter_policy_by_overlay(
+            policy,
+            overlay,
+            registry=registry,
+            load_plugins=allow_plugin_refs,
+        )
         router = UCB1Router(active_policy)
         if vault_path is not None:
             router.seed_from_records(TrajectoryVault(vault_path).load_all())
@@ -418,6 +483,9 @@ def _handle_run_cycle(
     slot_id: str | None,
     task_key: str | None,
     raw_now: str | None,
+    plugin_dir: Path | None = None,
+    include_optional: bool = False,
+    allow_plugin_refs: bool = False,
 ) -> int:
     try:
         if factory_records_path is not None and server_url is not None:
@@ -427,6 +495,14 @@ def _handle_run_cycle(
         overlay = (
             parse_overlay_config(parse_json_file(overlay_path))
             if overlay_path is not None
+            else None
+        )
+        registry = (
+            create_default_registry(
+                include_optional=include_optional,
+                plugin_dir=plugin_dir,
+            )
+            if overlay is not None
             else None
         )
         now_dt = _parse_rfc3339_now(raw_now)
@@ -456,6 +532,8 @@ def _handle_run_cycle(
             vault_path,
             repo_root,
             overlay=overlay,
+            registry=registry,
+            load_plugins=allow_plugin_refs,
             raw_factory_records=raw_records,
             ingest_slot_id=ingest_slot,
             ingest_task_key=ingest_task,
@@ -483,6 +561,105 @@ def _handle_run_cycle(
     return 0
 
 
+def _handle_adapters_list(include_optional: bool, plugin_dir: Path | None) -> int:
+    try:
+        registry = create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        descriptors = registry.list_descriptors(include_optional=include_optional)
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"adapters": [desc.to_dict() for desc in descriptors]}))
+    return 0
+
+
+def _handle_adapters_inspect(
+    adapter_id: str,
+    include_optional: bool,
+    plugin_dir: Path | None,
+) -> int:
+    try:
+        registry = create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        descriptor = registry.get(adapter_id).descriptor
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(descriptor.to_dict()))
+    return 0
+
+
+def _handle_adapters_check(
+    overlay_path: Path,
+    include_optional: bool,
+    plugin_dir: Path | None,
+    allow_plugin_refs: bool,
+    strict: bool,
+) -> int:
+    try:
+        overlay = parse_overlay_config(parse_json_file(overlay_path))
+        registry = create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        items = registry.check_overlay(overlay, load_plugins=allow_plugin_refs)
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    payload = {
+        "overlay_id": overlay.overlay_id,
+        "slots": [
+            {
+                "slot_id": str(item.slot_id),
+                "adapter_id": item.adapter_id,
+                "enabled": item.enabled,
+                "status": item.status.value,
+                "missing_env": list(item.missing_env),
+                "detail": item.detail,
+            }
+            for item in items
+        ],
+    }
+    print(json.dumps(payload))
+    hard_failure_statuses = {
+        AdapterHealthStatus.UNKNOWN_ADAPTER,
+        AdapterHealthStatus.OPTIONAL_UNLOADED,
+    }
+    for item in items:
+        if item.enabled and item.status in hard_failure_statuses:
+            return 2
+        if strict and item.enabled and item.status is not AdapterHealthStatus.READY:
+            return 2
+    return 0
+
+
+def _handle_adapters_export_factory(
+    overlay_path: Path,
+    include_optional: bool,
+    plugin_dir: Path | None,
+    allow_plugin_refs: bool,
+) -> int:
+    try:
+        overlay = parse_overlay_config(parse_json_file(overlay_path))
+        registry = create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        harnesses = registry.project_overlay_to_factoryd(
+            overlay,
+            load_plugins=allow_plugin_refs,
+        )
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"harnesses": harnesses}))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -505,7 +682,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_path: Path = args.policy_path
         opt_vault: Path | None = args.vault
         opt_overlay: Path | None = args.overlay
-        return _handle_route_select(policy_path, opt_vault, opt_overlay)
+        opt_plugin_dir: Path | None = args.plugin_dir
+        opt_include: bool = args.include_optional
+        opt_allow_refs: bool = args.allow_plugin_refs
+        return _handle_route_select(
+            policy_path,
+            opt_vault,
+            opt_overlay,
+            opt_plugin_dir,
+            opt_include,
+            opt_allow_refs,
+        )
     if args.command == "compact":
         cfg_path: Path = args.config_path
         v_path: Path = args.vault_path
@@ -555,6 +742,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         c_slot: str | None = args.slot_id
         c_task: str | None = args.task_key
         c_now: str | None = args.now
+        c_plugin_dir: Path | None = args.plugin_dir
+        c_include: bool = args.include_optional
+        c_allow_refs: bool = args.allow_plugin_refs
         return _handle_run_cycle(
             c_policy,
             c_harness,
@@ -567,6 +757,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             c_slot,
             c_task,
             c_now,
+            c_plugin_dir,
+            c_include,
+            c_allow_refs,
         )
+    if args.command == "adapters":
+        subcmd: str | None = args.adapters_command
+        if subcmd == "list":
+            l_include: bool = args.include_optional
+            l_plugin_dir: Path | None = args.plugin_dir
+            return _handle_adapters_list(l_include, l_plugin_dir)
+        if subcmd == "inspect":
+            i_id: str = args.adapter_id
+            i_include: bool = args.include_optional
+            i_plugin_dir: Path | None = args.plugin_dir
+            return _handle_adapters_inspect(i_id, i_include, i_plugin_dir)
+        if subcmd == "check":
+            k_overlay: Path = args.overlay_path
+            k_include: bool = args.include_optional
+            k_plugin_dir: Path | None = args.plugin_dir
+            k_allow_refs: bool = args.allow_plugin_refs
+            k_strict: bool = args.strict
+            return _handle_adapters_check(
+                k_overlay, k_include, k_plugin_dir, k_allow_refs, k_strict
+            )
+        if subcmd == "export-factory":
+            e_overlay: Path = args.overlay_path
+            e_include: bool = args.include_optional
+            e_plugin_dir: Path | None = args.plugin_dir
+            e_allow_refs: bool = args.allow_plugin_refs
+            return _handle_adapters_export_factory(
+                e_overlay, e_include, e_plugin_dir, e_allow_refs
+            )
+        parser.print_help(sys.stderr)
+        return 2
     parser.print_help(sys.stderr)
     return 2

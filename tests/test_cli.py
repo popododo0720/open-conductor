@@ -508,3 +508,199 @@ class TestCli(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_adapters_cli_commands_and_plugin_dir(self) -> None:
+        multi_overlay = "overlays/example/multi-agent.overlay.example.json"
+        val_proc = _run_cli("validate-contract", "overlay", multi_overlay)
+        self.assertEqual(val_proc.returncode, 0, msg=val_proc.stderr)
+
+        list_proc = _run_cli("adapters", "list")
+        self.assertEqual(list_proc.returncode, 0, msg=list_proc.stderr)
+        default_ids = {item["adapter_id"] for item in json.loads(list_proc.stdout)["adapters"]}
+        self.assertIn("codex-cli-v1", default_ids)
+        self.assertIn("antigravity-cli-v1", default_ids)
+        self.assertIn("pi-sdk-v1", default_ids)
+        self.assertNotIn("claude-cli-v1", default_ids)
+
+        list_opt = _run_cli("adapters", "list", "--include-optional")
+        self.assertEqual(list_opt.returncode, 0, msg=list_opt.stderr)
+        opt_ids = {item["adapter_id"] for item in json.loads(list_opt.stdout)["adapters"]}
+        self.assertIn("claude-cli-v1", opt_ids)
+
+        inspect_proc = _run_cli("adapters", "inspect", "codex-cli-v1")
+        self.assertEqual(inspect_proc.returncode, 0, msg=inspect_proc.stderr)
+        self.assertEqual(json.loads(inspect_proc.stdout)["harness_family"], "codex")
+
+        check_proc = _run_cli("adapters", "check", multi_overlay)
+        self.assertEqual(check_proc.returncode, 0, msg=check_proc.stderr)
+        checked_slots = {
+            item["slot_id"]: item for item in json.loads(check_proc.stdout)["slots"]
+        }
+        self.assertEqual(checked_slots["slot-claude"]["status"], "disabled")
+
+        export_proc = _run_cli("adapters", "export-factory", multi_overlay)
+        self.assertEqual(export_proc.returncode, 0, msg=export_proc.stderr)
+        exported = json.loads(export_proc.stdout)["harnesses"]
+        self.assertEqual(set(exported.keys()), {"codex", "agy", "pi"})
+        for entry in exported.values():
+            self.assertEqual(set(entry.keys()), {"image", "adapter"})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plugin_dir = Path(tmpdir) / "plugins"
+            plugin_dir.mkdir()
+            mod_name = "oc_cli_dropin_mod"
+            (plugin_dir / f"{mod_name}.py").write_text(
+                "\n".join(
+                    [
+                        "from __future__ import annotations",
+                        "from open_conductor.adapters import (",
+                        "    AdapterDescriptor,",
+                        "    BaseHarnessAdapter,",
+                        ")",
+                        "from open_conductor.types import (",
+                        "    AdapterAuthMode,",
+                        "    AdapterCapability,",
+                        "    AdapterId,",
+                        ")",
+                        "def create_dropin() -> BaseHarnessAdapter:",
+                        "    return BaseHarnessAdapter(",
+                        "        AdapterDescriptor(",
+                        "            adapter_id=AdapterId('cli-dropin-v1'),",
+                        "            harness_family='dropin',",
+                        "            protocol_version=1,",
+                        "            auth_mode=AdapterAuthMode.API_KEY,",
+                        "            optional_separate=False,",
+                        "            capabilities=(AdapterCapability.STREAMING,),",
+                        "            default_adapter_cmd=('/harness/dropin/adapter',),",
+                        "            description='CLI test drop-in plugin.',",
+                        "        )",
+                        "    )",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            manifest = {
+                "schema_version": "1.0",
+                "adapter_id": "cli-dropin-v1",
+                "harness_family": "dropin",
+                "protocol_version": 1,
+                "auth_mode": "api_key",
+                "optional_separate": False,
+                "capabilities": ["streaming"],
+                "entry_point": f"{mod_name}:create_dropin",
+            }
+            manifest_path = plugin_dir / "dropin.adapter.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            validate_manifest = _run_cli("validate-contract", "adapter-plugin", str(manifest_path))
+            self.assertEqual(validate_manifest.returncode, 0, msg=validate_manifest.stderr)
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{plugin_dir}"
+            plugin_list = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "open_conductor",
+                    "adapters",
+                    "list",
+                    "--plugin-dir",
+                    str(plugin_dir),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(plugin_list.returncode, 0, msg=plugin_list.stderr)
+            plugin_ids = {
+                item["adapter_id"] for item in json.loads(plugin_list.stdout)["adapters"]
+            }
+            self.assertIn("cli-dropin-v1", plugin_ids)
+
+            policy = {
+                "schema_version": "1.0",
+                "policy_id": "ucb1-dropin",
+                "exploration_c": 1.0,
+                "slots": [
+                    {
+                        "slot_id": "slot-dropin",
+                        "priority": 1,
+                        "max_consecutive_failures": 3,
+                        "cooldown_seconds": 60,
+                        "rate_limit_backoff_seconds": 30,
+                    }
+                ],
+                "fallback_order": ["slot-dropin"],
+            }
+            overlay = {
+                "schema_version": "1.0",
+                "overlay_id": "dropin-ov",
+                "slots": {
+                    "slot-dropin": {
+                        "endpoint_ref": "${DROPIN_ENDPOINT}",
+                        "model_ref": "${DROPIN_MODEL}",
+                        "api_key_env": None,
+                        "adapter": "cli-dropin-v1",
+                    }
+                },
+            }
+            policy_path = Path(tmpdir) / "policy.json"
+            overlay_path = Path(tmpdir) / "overlay.json"
+            harness_path = Path(tmpdir) / "harness.json"
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            repo_dir = Path(tmpdir) / "repo"
+            repo_dir.mkdir()
+            policy_path.write_text(json.dumps(policy), encoding="utf-8")
+            overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+            harness_path.write_text(json.dumps(_valid_samples()[2][1]), encoding="utf-8")
+
+            route_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "open_conductor",
+                    "route-select",
+                    str(policy_path),
+                    "--overlay",
+                    str(overlay_path),
+                    "--plugin-dir",
+                    str(plugin_dir),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(route_proc.returncode, 0, msg=route_proc.stderr)
+            self.assertEqual(json.loads(route_proc.stdout)["slot_id"], "slot-dropin")
+
+            cycle_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "open_conductor",
+                    "run-cycle",
+                    str(policy_path),
+                    str(harness_path),
+                    str(vault_path),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    str(overlay_path),
+                    "--plugin-dir",
+                    str(plugin_dir),
+                    "--now",
+                    "2026-12-19T10:00:00Z",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cycle_proc.returncode, 0, msg=cycle_proc.stderr)
+            self.assertEqual(json.loads(cycle_proc.stdout)["selected_slot"], "slot-dropin")

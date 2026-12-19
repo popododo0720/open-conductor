@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import NewType
 
 AttemptId = NewType("AttemptId", str)
@@ -11,8 +12,13 @@ RunId = NewType("RunId", str)
 TaskKey = NewType("TaskKey", str)
 SlotId = NewType("SlotId", str)
 PolicyId = NewType("PolicyId", str)
+AdapterId = NewType("AdapterId", str)
 
 PolicyParamValue = str | int | float | bool
+
+
+def _empty_options() -> Mapping[str, PolicyParamValue]:
+    return MappingProxyType({})
 
 
 class ContractError(ValueError):
@@ -125,12 +131,59 @@ class HarnessConfig:
     evolution: EvolutionGateConfig
 
 
+class AdapterAuthMode(StrEnum):
+    OAUTH_SUBSCRIPTION = "oauth_subscription"
+    API_KEY = "api_key"
+    OPENAI_COMPAT = "openai_compat"
+    LOCAL_PROCESS = "local_process"
+    NONE = "none"
+
+
+class AdapterCapability(StrEnum):
+    STREAMING = "streaming"
+    SESSION_RESUME = "session_resume"
+    MODEL_HOTSWAP = "model_hotswap"
+    TOOL_CALLS = "tool_calls"
+    REASONING = "reasoning"
+    BLOB_ATTACHMENTS = "blob_attachments"
+    OPENAI_COMPAT = "openai_compat"
+
+
+class AdapterHealthStatus(StrEnum):
+    READY = "ready"
+    DISABLED = "disabled"
+    OPTIONAL_UNLOADED = "optional_unloaded"
+    MISSING_ENV = "missing_env"
+    UNKNOWN_ADAPTER = "unknown_adapter"
+
+
 @dataclass(frozen=True, slots=True)
 class LocalSlotBinding:
     endpoint_ref: str
     model_ref: str
     api_key_env: str | None
     adapter: str
+    enabled: bool = True
+    harness_name: str | None = None
+    plugin_ref: str | None = None
+    factory_image: str | None = None
+    factory_adapter: tuple[str, ...] = ()
+    options: Mapping[str, PolicyParamValue] = field(default_factory=_empty_options)
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterPluginManifest:
+    schema_version: str
+    adapter_id: AdapterId
+    harness_family: str
+    protocol_version: int
+    auth_mode: AdapterAuthMode
+    optional_separate: bool
+    capabilities: tuple[AdapterCapability, ...]
+    entry_point: str
+    default_adapter_cmd: tuple[str, ...] = ()
+    required_env_vars: tuple[str, ...] = ()
+    description: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
