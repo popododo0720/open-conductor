@@ -11,6 +11,11 @@ from open_conductor.compaction import run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
 from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
 from open_conductor.factory_adapter import convert_factory_records
+from open_conductor.factory_client import (
+    FactoryAgentSummary,
+    FactoryApiClient,
+    FactoryLoginSummary,
+)
 from open_conductor.router import UCB1Router
 from open_conductor.types import (
     ContractError,
@@ -38,6 +43,23 @@ class CycleReport:
     replay_samples: int
     evolution_proposals: int
     distillation_ready: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryLiveReport:
+    agents_count: int
+    active_harnesses: tuple[str, ...]
+    expected_harnesses: tuple[str, ...]
+    missing_harnesses: tuple[str, ...]
+    unexpected_disabled_harnesses: tuple[str, ...]
+    mapped_agents: Mapping[str, SlotId]
+    logins: tuple[FactoryLoginSummary, ...]
+    records_fetched: int
+    converted_trajectories: int
+    skipped_deltas: int
+    deduplicated_events: int
+    fallback_triggers: tuple[str, ...]
+    ok: bool
 
 
 def filter_policy_by_overlay(
@@ -91,6 +113,123 @@ def filter_policy_by_overlay(
     return filtered_policy, skipped_slots
 
 
+def map_agents_to_slots(
+    agents: Sequence[FactoryAgentSummary],
+    overlay: OverlayConfig,
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+) -> dict[str, SlotId]:
+    """Map live non-deleted Factory agents to enabled overlay slots deterministically."""
+    effective_registry = registry if registry is not None else create_default_registry()
+    by_harness: dict[str, list[tuple[SlotId, str]]] = {}
+    for slot_id in sorted(overlay.slots.keys(), key=str):
+        binding = overlay.slots[slot_id]
+        if not binding.enabled:
+            continue
+        adapter = effective_registry.resolve_for_binding(
+            slot_id,
+            binding,
+            load_plugins=load_plugins,
+        )
+        runtime = adapter.resolve_runtime(slot_id, binding, env={})
+        by_harness.setdefault(runtime.harness_name, []).append((slot_id, binding.model_ref))
+
+    mapped: dict[str, SlotId] = {}
+    for agent in agents:
+        if agent.deleted:
+            continue
+        candidates = by_harness.get(agent.harness)
+        if not candidates:
+            continue
+        matched_slot = candidates[0][0]
+        for slot_id, model_ref in candidates:
+            if model_ref == agent.model:
+                matched_slot = slot_id
+                break
+        mapped[agent.agent_id] = matched_slot
+    return mapped
+
+
+def verify_factory_live(
+    client: FactoryApiClient,
+    overlay: OverlayConfig,
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+    record_limit: int = 50,
+    policy_id: PolicyId = PolicyId("live-verify"),
+    task_key: TaskKey = TaskKey("factory/verify"),
+) -> FactoryLiveReport:
+    """Verify live Factory agents, logins, and records against an overlay configuration."""
+    effective_registry = registry if registry is not None else create_default_registry()
+    expected_set: set[str] = set()
+    disabled_set: set[str] = set()
+    fallback_slot: SlotId | None = None
+
+    for slot_id in sorted(overlay.slots.keys(), key=str):
+        binding = overlay.slots[slot_id]
+        if binding.enabled:
+            adapter = effective_registry.resolve_for_binding(
+                slot_id,
+                binding,
+                load_plugins=load_plugins,
+            )
+            runtime = adapter.resolve_runtime(slot_id, binding, env={})
+            expected_set.add(runtime.harness_name)
+            if fallback_slot is None:
+                fallback_slot = slot_id
+        else:
+            if binding.harness_name:
+                disabled_set.add(binding.harness_name)
+            elif effective_registry.has(binding.adapter):
+                desc = effective_registry.get(binding.adapter).descriptor
+                disabled_set.add(desc.default_harness_name or desc.harness_family)
+
+    if fallback_slot is None:
+        raise ContractError("overlay defines no enabled slots for factory verification")
+
+    agents = client.list_agents()
+    logins = client.list_logins()
+    records_page = client.fetch_records_page(limit=record_limit)
+
+    live_agents = tuple(agent for agent in agents if not agent.deleted)
+    live_harness_set = {agent.harness for agent in live_agents}
+    disabled_only = disabled_set - expected_set
+    missing_harnesses = tuple(sorted(expected_set - live_harness_set))
+    unexpected_disabled = tuple(sorted(disabled_only & live_harness_set))
+
+    agent_slot_map = map_agents_to_slots(
+        live_agents,
+        overlay,
+        registry=effective_registry,
+        load_plugins=load_plugins,
+    )
+    converted = convert_factory_records(
+        records_page.records,
+        slot_id=fallback_slot,
+        policy_id=policy_id,
+        task_key=task_key,
+        agent_slot_map=agent_slot_map,
+    )
+
+    return FactoryLiveReport(
+        agents_count=len(live_agents),
+        active_harnesses=tuple(sorted(live_harness_set)),
+        expected_harnesses=tuple(sorted(expected_set)),
+        missing_harnesses=missing_harnesses,
+        unexpected_disabled_harnesses=unexpected_disabled,
+        mapped_agents=agent_slot_map,
+        logins=logins,
+        records_fetched=len(records_page.records),
+        converted_trajectories=len(converted.records),
+        skipped_deltas=converted.skipped_deltas,
+        deduplicated_events=converted.deduplicated_events,
+        fallback_triggers=tuple(trig.value for trig in converted.fallback_triggers),
+        ok=not missing_harnesses and not unexpected_disabled,
+    )
+
+
 def run_pipeline_cycle(
     policy: RouterPolicy,
     harness_config: HarnessConfig,
@@ -101,6 +240,7 @@ def run_pipeline_cycle(
     registry: AdapterRegistry | None = None,
     load_plugins: bool = False,
     raw_factory_records: Sequence[Mapping[str, object]] = (),
+    agent_slot_map: Mapping[str, SlotId] | None = None,
     ingest_slot_id: SlotId | None = None,
     ingest_policy_id: PolicyId | None = None,
     ingest_task_key: TaskKey | None = None,
@@ -134,7 +274,15 @@ def run_pipeline_cycle(
             ingest_policy_id if ingest_policy_id is not None else active_policy.policy_id
         )
         target_task = ingest_task_key if ingest_task_key is not None else TaskKey("factory/sync")
-        if (
+        if agent_slot_map:
+            converted = convert_factory_records(
+                raw_factory_records,
+                slot_id=target_slot,
+                policy_id=target_policy,
+                task_key=target_task,
+                agent_slot_map=agent_slot_map,
+            )
+        elif (
             overlay is not None
             and effective_registry is not None
             and target_slot in overlay.slots

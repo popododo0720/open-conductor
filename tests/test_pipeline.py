@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import json
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
 
 from open_conductor.adapters import create_default_registry
-from open_conductor.pipeline import filter_policy_by_overlay, run_pipeline_cycle
+from open_conductor.factory_client import (
+    FactoryAgentSummary,
+    FactoryApiClient,
+    FactoryClientConfig,
+)
+from open_conductor.pipeline import (
+    filter_policy_by_overlay,
+    map_agents_to_slots,
+    run_pipeline_cycle,
+    verify_factory_live,
+)
 from open_conductor.types import (
     CompactionConfig,
     ContractError,
@@ -362,3 +375,231 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(report.imported_records, 1)
             self.assertEqual(report.skipped_unbound_slots, (SlotId("slot-claude"),))
             self.assertNotEqual(report.selected_slot, SlotId("slot-claude"))
+
+    def test_map_agents_to_slots_and_verify_factory_live(self) -> None:
+        overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="multi-live",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-codex"): LocalSlotBinding(
+                        endpoint_ref="cli://codex",
+                        model_ref="${CONDUCTOR_CODEX_MODEL}",
+                        api_key_env=None,
+                        adapter="codex-cli-v1",
+                        enabled=True,
+                        harness_name="codex",
+                    ),
+                    SlotId("slot-antigravity"): LocalSlotBinding(
+                        endpoint_ref="cli://antigravity",
+                        model_ref="${CONDUCTOR_AGY_MODEL}",
+                        api_key_env=None,
+                        adapter="antigravity-cli-v1",
+                        enabled=True,
+                        harness_name="agy",
+                    ),
+                    SlotId("slot-opencode"): LocalSlotBinding(
+                        endpoint_ref="cli://opencode",
+                        model_ref="${CONDUCTOR_OMO_MODEL}",
+                        api_key_env=None,
+                        adapter="opencode-cli-v1",
+                        enabled=True,
+                        harness_name="omo",
+                    ),
+                    SlotId("slot-pi"): LocalSlotBinding(
+                        endpoint_ref="${CONDUCTOR_PI_ENDPOINT}",
+                        model_ref="deepseek/deepseek-chat",
+                        api_key_env="CONDUCTOR_PI_API_KEY",
+                        adapter="pi-sdk-v1",
+                        enabled=True,
+                        harness_name="pi",
+                    ),
+                    SlotId("slot-claude"): LocalSlotBinding(
+                        endpoint_ref="cli://claude",
+                        model_ref="${CONDUCTOR_CLAUDE_MODEL}",
+                        api_key_env=None,
+                        adapter="claude-cli-v1",
+                        enabled=False,
+                        harness_name="claude",
+                    ),
+                }
+            ),
+        )
+        agents = (
+            FactoryAgentSummary("ag_codex", "plug-codex", "codex", "default"),
+            FactoryAgentSummary("ag_agy", "plug-agy", "agy", "default"),
+            FactoryAgentSummary("ag_omo", "plug-omo", "omo", "opencode/big-pickle"),
+            FactoryAgentSummary("ag_pi", "plug-pi", "pi", "deepseek/deepseek-chat"),
+            FactoryAgentSummary("ag_del", "old-codex", "codex", "default", deleted=True),
+        )
+        reg = create_default_registry(discover_entry_points=False)
+        mapped = map_agents_to_slots(agents, overlay, registry=reg)
+        self.assertEqual(
+            mapped,
+            {
+                "ag_codex": SlotId("slot-codex"),
+                "ag_agy": SlotId("slot-antigravity"),
+                "ag_omo": SlotId("slot-opencode"),
+                "ag_pi": SlotId("slot-pi"),
+            },
+        )
+
+        class _VerifyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/v1/agents"):
+                    body: dict[str, object] = {
+                        "agents": [
+                            {
+                                "id": "ag_codex",
+                                "name": "plug-codex",
+                                "harness": "codex",
+                                "model": "default",
+                            },
+                            {
+                                "id": "ag_agy",
+                                "name": "plug-agy",
+                                "harness": "agy",
+                                "model": "default",
+                            },
+                            {
+                                "id": "ag_omo",
+                                "name": "plug-omo",
+                                "harness": "omo",
+                                "model": "opencode/big-pickle",
+                            },
+                            {
+                                "id": "ag_pi",
+                                "name": "plug-pi",
+                                "harness": "pi",
+                                "model": "deepseek/deepseek-chat",
+                            },
+                        ],
+                        "next": "",
+                        "end": True,
+                    }
+                elif self.path.startswith("/api/v1/logins"):
+                    body = {"logins": []}
+                elif self.path.startswith("/api/v1/records"):
+                    body = {
+                        "records": [
+                            {
+                                "id": 1,
+                                "agent": "ag_omo",
+                                "turn": "tu_1",
+                                "source": "adapter",
+                                "pod_run": "pr_1",
+                                "seq": 1,
+                                "at": "2026-12-19T11:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                            {
+                                "id": 2,
+                                "agent": "ag_codex",
+                                "turn": "tu_2",
+                                "source": "adapter",
+                                "pod_run": "pr_2",
+                                "seq": 1,
+                                "at": "2026-12-19T11:00:01Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "auth_required"},
+                            },
+                        ],
+                        "next": 3,
+                        "end": True,
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _VerifyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            live = verify_factory_live(client, overlay, registry=reg)
+            self.assertTrue(live.ok)
+            self.assertEqual(live.agents_count, 4)
+            self.assertEqual(live.active_harnesses, ("agy", "codex", "omo", "pi"))
+            self.assertEqual(live.missing_harnesses, ())
+            self.assertEqual(live.unexpected_disabled_harnesses, ())
+            self.assertEqual(live.converted_trajectories, 2)
+            self.assertEqual(live.fallback_triggers, ("auth_required",))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        policy = RouterPolicy(
+            schema_version="1.0",
+            policy_id=PolicyId("ucb1-multi"),
+            exploration_c=1.0,
+            slots=(
+                SlotSpec(SlotId("slot-codex"), 1, 3, 60, 30),
+                SlotSpec(SlotId("slot-antigravity"), 2, 3, 60, 30),
+                SlotSpec(SlotId("slot-opencode"), 3, 3, 60, 30),
+                SlotSpec(SlotId("slot-pi"), 4, 3, 60, 30),
+                SlotSpec(SlotId("slot-claude"), 5, 3, 60, 30),
+            ),
+            fallback_order=(
+                SlotId("slot-codex"),
+                SlotId("slot-antigravity"),
+                SlotId("slot-opencode"),
+                SlotId("slot-pi"),
+                SlotId("slot-claude"),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            run_pipeline_cycle(
+                policy,
+                _harness_config(),
+                vault_path,
+                root,
+                overlay=overlay,
+                registry=reg,
+                agent_slot_map=mapped,
+                raw_factory_records=[
+                    {
+                        "id": 10,
+                        "agent": "ag_codex",
+                        "turn": "tu_10",
+                        "source": "adapter",
+                        "pod_run": "pr_c",
+                        "seq": 1,
+                        "at": "2026-12-19T11:00:00Z",
+                        "type": "turn_end",
+                        "payload": {"outcome": "completed"},
+                    },
+                    {
+                        "id": 11,
+                        "agent": "ag_pi",
+                        "turn": "tu_11",
+                        "source": "adapter",
+                        "pod_run": "pr_p",
+                        "seq": 1,
+                        "at": "2026-12-19T11:00:01Z",
+                        "type": "turn_end",
+                        "payload": {"outcome": "completed"},
+                    },
+                ],
+                now=datetime(2026, 12, 19, 11, 5, 0, tzinfo=UTC),
+            )
+            slots_seen = {rec.slot_id for rec in TrajectoryVault(vault_path).load_all()}
+            self.assertEqual(slots_seen, {SlotId("slot-codex"), SlotId("slot-pi")})

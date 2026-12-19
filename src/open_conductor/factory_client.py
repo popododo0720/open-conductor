@@ -16,16 +16,45 @@ from open_conductor.scrubber import scrub_text
 from open_conductor.types import ContractError
 
 FACTORY_RECORDS_MAX_LIMIT = 500
+FACTORY_RECORDS_MAX_TYPES = 32
 FACTORY_MAX_PAGE_BYTES = 1024 * 1024
+FACTORY_MAX_RECORD_PAGE_BYTES = 34 * 1024 * 1024
 FACTORY_MAX_PATCH_BYTES = 64 * 1024
 
-_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_ENV_NAME_RE = re.compile(r"\A[A-Z][A-Z0-9_]*\Z")
 
 
 @dataclass(frozen=True, slots=True)
 class FactoryRecordsPage:
     records: tuple[Mapping[str, object], ...]
     next_cursor: str | None
+    end: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryAgentSummary:
+    agent_id: str
+    name: str
+    harness: str
+    model: str
+    login_group: str | None = None
+    deleted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryAgentsPage:
+    agents: tuple[FactoryAgentSummary, ...]
+    next_cursor: str | None
+    end: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryLoginSummary:
+    login_id: str
+    harness: str
+    group: str
+    state_type: str
+    why: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +62,7 @@ class FactoryClientConfig:
     server_url: str
     token_env: str | None = "FACTORY_TOKEN"
     timeout_seconds: float = 15.0
+    max_page_bytes: int = FACTORY_MAX_PAGE_BYTES
 
     def __post_init__(self) -> None:
         normalized_url = validate_factory_server_url(self.server_url)
@@ -45,6 +75,15 @@ class FactoryClientConfig:
             or self.timeout_seconds <= 0.0
         ):
             raise ContractError("timeout_seconds must be a finite number > 0")
+        if (
+            isinstance(self.max_page_bytes, bool)
+            or not isinstance(self.max_page_bytes, int)
+            or self.max_page_bytes < 1
+            or self.max_page_bytes > FACTORY_MAX_RECORD_PAGE_BYTES
+        ):
+            raise ContractError(
+                f"max_page_bytes must be in [1, {FACTORY_MAX_RECORD_PAGE_BYTES}]"
+            )
 
 
 def validate_factory_server_url(url: str) -> str:
@@ -81,24 +120,32 @@ def _to_str_dict(raw: object, field: str) -> dict[str, object]:
     return out
 
 
-def parse_factory_records_response(body: bytes) -> FactoryRecordsPage:
-    """Parse a bounded GET /api/v1/records JSON body into records and optional cursor."""
-    if len(body) > FACTORY_MAX_PAGE_BYTES:
-        raise ContractError(f"factory records response exceeds {FACTORY_MAX_PAGE_BYTES} bytes")
+def _decode_json_body(body: bytes, *, max_bytes: int, label: str) -> object:
+    if len(body) > max_bytes:
+        raise ContractError(f"{label} exceeds {max_bytes} bytes")
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ContractError("factory records response is not valid UTF-8") from exc
+        raise ContractError(f"{label} is not valid UTF-8") from exc
     try:
-        loaded: object = json.loads(text)
+        return json.loads(text)
     except json.JSONDecodeError as exc:
-        raise ContractError(f"factory records response is invalid JSON: {exc.msg}") from exc
+        raise ContractError(f"{label} is invalid JSON: {exc.msg}") from exc
+
+
+def parse_factory_records_response(
+    body: bytes,
+    *,
+    max_bytes: int = FACTORY_MAX_PAGE_BYTES,
+) -> FactoryRecordsPage:
+    """Parse a bounded GET /api/v1/records JSON body into records and pagination state."""
+    loaded = _decode_json_body(body, max_bytes=max_bytes, label="factory records response")
 
     if isinstance(loaded, list):
         records = tuple(
             _to_str_dict(item, f"factory.records[{idx}]") for idx, item in enumerate(loaded)
         )
-        return FactoryRecordsPage(records=records, next_cursor=None)
+        return FactoryRecordsPage(records=records, next_cursor=None, end=True)
 
     root = _to_str_dict(loaded, "factory.records_response")
     raw_records = root.get("records")
@@ -108,16 +155,159 @@ def parse_factory_records_response(body: bytes) -> FactoryRecordsPage:
         _to_str_dict(item, f"factory.records[{idx}]") for idx, item in enumerate(raw_records)
     )
 
+    if "end" in root or "next" in root:
+        end_value = True
+        if "end" in root:
+            raw_end = root["end"]
+            if not isinstance(raw_end, bool):
+                raise ContractError("factory.records_response.end: expected boolean")
+            end_value = raw_end
+        parsed_next: str | None = None
+        raw_next = root.get("next")
+        if raw_next is None:
+            parsed_next = None
+        elif isinstance(raw_next, bool):
+            raise ContractError("factory.records_response.next: expected string or integer")
+        elif isinstance(raw_next, int):
+            if raw_next < 0:
+                raise ContractError("factory.records_response.next: expected integer >= 0")
+            parsed_next = str(raw_next)
+        elif isinstance(raw_next, str):
+            parsed_next = raw_next or None
+        else:
+            raise ContractError("factory.records_response.next: expected string or integer")
+        next_cursor = None if end_value else parsed_next
+        return FactoryRecordsPage(records=records, next_cursor=next_cursor, end=end_value)
+
     raw_cursor = root.get("next_cursor")
-    next_cursor: str | None
+    next_cursor_legacy: str | None
     if raw_cursor is None or raw_cursor == "":
-        next_cursor = None
+        next_cursor_legacy = None
     elif isinstance(raw_cursor, str):
-        next_cursor = raw_cursor
+        next_cursor_legacy = raw_cursor
     else:
         raise ContractError("factory.records_response.next_cursor: expected string or null")
 
-    return FactoryRecordsPage(records=records, next_cursor=next_cursor)
+    return FactoryRecordsPage(
+        records=records,
+        next_cursor=next_cursor_legacy,
+        end=next_cursor_legacy is None,
+    )
+
+
+def parse_factory_agents_response(
+    body: bytes,
+    *,
+    max_bytes: int = FACTORY_MAX_PAGE_BYTES,
+) -> FactoryAgentsPage:
+    """Parse a bounded GET /api/v1/agents JSON body into agent summaries and cursor state."""
+    loaded = _decode_json_body(body, max_bytes=max_bytes, label="factory agents response")
+    root = _to_str_dict(loaded, "factory.agents_response")
+    raw_agents = root.get("agents")
+    if not isinstance(raw_agents, Sequence) or isinstance(raw_agents, str | bytes | bytearray):
+        raise ContractError("factory.agents_response.agents: expected JSON array")
+
+    agents: list[FactoryAgentSummary] = []
+    for idx, item in enumerate(raw_agents):
+        field = f"factory.agents[{idx}]"
+        agent_map = _to_str_dict(item, field)
+        raw_id = agent_map.get("id")
+        if not isinstance(raw_id, str):
+            raise ContractError(f"{field}.id: expected string")
+        agent_id = validate_factory_id(raw_id, field=f"{field}.id")
+
+        raw_name = agent_map.get("name")
+        raw_harness = agent_map.get("harness")
+        raw_model = agent_map.get("model")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ContractError(f"{field}.name: expected non-empty string")
+        if not isinstance(raw_harness, str) or not raw_harness.strip():
+            raise ContractError(f"{field}.harness: expected non-empty string")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            raise ContractError(f"{field}.model: expected non-empty string")
+
+        login_group: str | None = None
+        raw_grants = agent_map.get("grants")
+        if raw_grants is not None:
+            grants_map = _to_str_dict(raw_grants, f"{field}.grants")
+            raw_login_group = grants_map.get("login_group")
+            if isinstance(raw_login_group, str) and raw_login_group.strip():
+                login_group = raw_login_group
+
+        deleted = bool(agent_map.get("deleted_at"))
+        agents.append(
+            FactoryAgentSummary(
+                agent_id=agent_id,
+                name=raw_name,
+                harness=raw_harness,
+                model=raw_model,
+                login_group=login_group,
+                deleted=deleted,
+            )
+        )
+
+    end_value = True
+    if "end" in root:
+        raw_end = root["end"]
+        if not isinstance(raw_end, bool):
+            raise ContractError("factory.agents_response.end: expected boolean")
+        end_value = raw_end
+
+    raw_next = root.get("next")
+    next_cursor: str | None = None
+    if raw_next is not None:
+        if not isinstance(raw_next, str):
+            raise ContractError("factory.agents_response.next: expected string")
+        if not end_value and raw_next:
+            next_cursor = raw_next
+
+    return FactoryAgentsPage(agents=tuple(agents), next_cursor=next_cursor, end=end_value)
+
+
+def parse_factory_logins_response(
+    body: bytes,
+    *,
+    max_bytes: int = FACTORY_MAX_PAGE_BYTES,
+) -> tuple[FactoryLoginSummary, ...]:
+    """Parse a bounded GET /api/v1/logins JSON body into login state summaries."""
+    loaded = _decode_json_body(body, max_bytes=max_bytes, label="factory logins response")
+    root = _to_str_dict(loaded, "factory.logins_response")
+    raw_logins = root.get("logins")
+    if not isinstance(raw_logins, Sequence) or isinstance(raw_logins, str | bytes | bytearray):
+        raise ContractError("factory.logins_response.logins: expected JSON array")
+
+    logins: list[FactoryLoginSummary] = []
+    for idx, item in enumerate(raw_logins):
+        field = f"factory.logins[{idx}]"
+        login_map = _to_str_dict(item, field)
+        raw_id = login_map.get("id")
+        if not isinstance(raw_id, str):
+            raise ContractError(f"{field}.id: expected string")
+        login_id = validate_factory_id(raw_id, field=f"{field}.id")
+
+        raw_harness = login_map.get("harness")
+        raw_group = login_map.get("group")
+        if not isinstance(raw_harness, str) or not raw_harness.strip():
+            raise ContractError(f"{field}.harness: expected non-empty string")
+        if not isinstance(raw_group, str) or not raw_group.strip():
+            raise ContractError(f"{field}.group: expected non-empty string")
+
+        state_map = _to_str_dict(login_map.get("state"), f"{field}.state")
+        raw_state_type = state_map.get("type")
+        if not isinstance(raw_state_type, str) or not raw_state_type.strip():
+            raise ContractError(f"{field}.state.type: expected non-empty string")
+        raw_why = state_map.get("why")
+        why: str | None = raw_why if isinstance(raw_why, str) and raw_why else None
+        logins.append(
+            FactoryLoginSummary(
+                login_id=login_id,
+                harness=raw_harness,
+                group=raw_group,
+                state_type=raw_state_type,
+                why=why,
+            )
+        )
+    return tuple(logins)
 
 
 def _flush_sse_frame(data_lines: list[str], frame_idx: int) -> dict[str, object] | None:
@@ -187,13 +377,30 @@ class FactoryApiClient:
         scrubbed, _ = scrub_text(snippet, field="factory.http_error")
         return scrubbed.strip()
 
+    def _get_bytes(self, path: str, *, label: str) -> bytes:
+        url = f"{self._config.server_url}{path}"
+        request = urllib.request.Request(url, headers=self._auth_headers(), method="GET")
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self._config.timeout_seconds
+            ) as response:
+                return bytes(response.read(self._config.max_page_bytes + 1))
+        except urllib.error.HTTPError as exc:
+            with contextlib.closing(exc):
+                detail = self._scrub_error_detail(bytes(exc.read(512)))
+            raise ContractError(f"factory GET {label} HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ContractError(f"factory GET {label} failed: {exc}") from exc
+
     def fetch_records_page(
         self,
         *,
         limit: int = 100,
         after: str | None = None,
+        agent: str | None = None,
+        types: Sequence[str] | None = None,
     ) -> FactoryRecordsPage:
-        """Fetch one page from GET /api/v1/records within Factory's limit and 1 MiB cap."""
+        """Fetch one page from GET /api/v1/records within Factory's limit and page cap."""
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ContractError("limit must be an integer")
         if limit < 1 or limit > FACTORY_RECORDS_MAX_LIMIT:
@@ -203,23 +410,26 @@ class FactoryApiClient:
             if not after or "\x00" in after:
                 raise ContractError("after cursor must be a non-empty string without NUL")
             params["after"] = after
+        if agent is not None:
+            params["agent"] = validate_factory_id(agent, field="agent")
+        if types is not None:
+            if len(types) > FACTORY_RECORDS_MAX_TYPES:
+                raise ContractError(
+                    f"types must contain at most {FACTORY_RECORDS_MAX_TYPES} entries"
+                )
+            validated_types: list[str] = []
+            for idx, item in enumerate(types):
+                if not item or "\x00" in item or "," in item:
+                    raise ContractError(
+                        f"types[{idx}]: must be a non-empty string without commas or NUL"
+                    )
+                validated_types.append(item)
+            if validated_types:
+                params["types"] = ",".join(validated_types)
 
         query = urllib.parse.urlencode(params)
-        url = f"{self._config.server_url}/api/v1/records?{query}"
-        request = urllib.request.Request(url, headers=self._auth_headers(), method="GET")
-        try:
-            with urllib.request.urlopen(
-                request, timeout=self._config.timeout_seconds
-            ) as response:
-                body = bytes(response.read(FACTORY_MAX_PAGE_BYTES + 1))
-        except urllib.error.HTTPError as exc:
-            with contextlib.closing(exc):
-                detail = self._scrub_error_detail(bytes(exc.read(512)))
-            raise ContractError(f"factory GET /api/v1/records HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise ContractError(f"factory GET /api/v1/records failed: {exc}") from exc
-
-        return parse_factory_records_response(body)
+        body = self._get_bytes(f"/api/v1/records?{query}", label="/api/v1/records")
+        return parse_factory_records_response(body, max_bytes=self._config.max_page_bytes)
 
     def fetch_all_records(
         self,
@@ -227,8 +437,10 @@ class FactoryApiClient:
         limit: int = 100,
         max_pages: int = 20,
         after: str | None = None,
+        agent: str | None = None,
+        types: Sequence[str] | None = None,
     ) -> tuple[dict[str, object], ...]:
-        """Paginate GET /api/v1/records until exhausted, loop detected, or max_pages reached."""
+        """Paginate GET /api/v1/records until end, loop detected, or max_pages reached."""
         if isinstance(max_pages, bool) or max_pages < 1:
             raise ContractError("max_pages must be an integer >= 1")
         collected: list[dict[str, object]] = []
@@ -238,14 +450,69 @@ class FactoryApiClient:
             seen_cursors.add(cursor)
 
         for _ in range(max_pages):
-            page = self.fetch_records_page(limit=limit, after=cursor)
+            page = self.fetch_records_page(
+                limit=limit, after=cursor, agent=agent, types=types
+            )
             collected.extend(dict(rec) for rec in page.records)
-            if page.next_cursor is None or page.next_cursor in seen_cursors:
+            if page.end or page.next_cursor is None or page.next_cursor in seen_cursors:
                 break
             seen_cursors.add(page.next_cursor)
             cursor = page.next_cursor
 
         return tuple(collected)
+
+    def fetch_agents_page(
+        self,
+        *,
+        limit: int = 100,
+        after: str | None = None,
+        name: str | None = None,
+    ) -> FactoryAgentsPage:
+        """Fetch one page from GET /api/v1/agents."""
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ContractError("limit must be an integer")
+        if limit < 1 or limit > FACTORY_RECORDS_MAX_LIMIT:
+            raise ContractError(f"limit must be in [1, {FACTORY_RECORDS_MAX_LIMIT}]")
+        params: dict[str, str] = {"limit": str(limit)}
+        if after is not None:
+            params["after"] = validate_factory_id(after, field="after")
+        if name is not None:
+            if not name.strip() or "\x00" in name:
+                raise ContractError("name must be a non-empty string without NUL")
+            params["name"] = name
+
+        query = urllib.parse.urlencode(params)
+        body = self._get_bytes(f"/api/v1/agents?{query}", label="/api/v1/agents")
+        return parse_factory_agents_response(body, max_bytes=self._config.max_page_bytes)
+
+    def list_agents(
+        self,
+        *,
+        limit: int = 100,
+        max_pages: int = 20,
+        name: str | None = None,
+    ) -> tuple[FactoryAgentSummary, ...]:
+        """Paginate GET /api/v1/agents until end, loop detected, or max_pages reached."""
+        if isinstance(max_pages, bool) or max_pages < 1:
+            raise ContractError("max_pages must be an integer >= 1")
+        collected: list[FactoryAgentSummary] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+
+        for _ in range(max_pages):
+            page = self.fetch_agents_page(limit=limit, after=cursor, name=name)
+            collected.extend(page.agents)
+            if page.end or page.next_cursor is None or page.next_cursor in seen_cursors:
+                break
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+
+        return tuple(collected)
+
+    def list_logins(self) -> tuple[FactoryLoginSummary, ...]:
+        """List configured login groups and states from GET /api/v1/logins."""
+        body = self._get_bytes("/api/v1/logins", label="/api/v1/logins")
+        return parse_factory_logins_response(body, max_bytes=self._config.max_page_bytes)
 
     def patch_agent(
         self,

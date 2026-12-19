@@ -26,8 +26,17 @@ from open_conductor.contracts import (
 )
 from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
 from open_conductor.factory_adapter import FactoryConversionResult, convert_factory_records
-from open_conductor.factory_client import FactoryApiClient, FactoryClientConfig
-from open_conductor.pipeline import filter_policy_by_overlay, run_pipeline_cycle
+from open_conductor.factory_client import (
+    FACTORY_MAX_RECORD_PAGE_BYTES,
+    FactoryApiClient,
+    FactoryClientConfig,
+)
+from open_conductor.pipeline import (
+    filter_policy_by_overlay,
+    map_agents_to_slots,
+    run_pipeline_cycle,
+    verify_factory_live,
+)
 from open_conductor.router import UCB1Router
 from open_conductor.types import AdapterHealthStatus, ContractError, PolicyId, SlotId, TaskKey
 from open_conductor.vault import AppendStatus, TrajectoryVault
@@ -124,13 +133,32 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sync_parser.add_argument("--server-url", type=str, default=None)
     sync_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
-    sync_parser.add_argument("--slot-id", required=True)
+    sync_parser.add_argument("--slot-id", type=str, default=None)
+    sync_parser.add_argument("--overlay", type=Path, default=None)
+    sync_parser.add_argument("--plugin-dir", type=Path, default=None)
+    sync_parser.add_argument("--include-optional", action="store_true")
+    sync_parser.add_argument("--allow-plugin-refs", action="store_true")
+    sync_parser.add_argument("--agent", type=str, default=None)
+    sync_parser.add_argument("--types", type=str, default=None)
     sync_parser.add_argument("--policy-id", required=True)
     sync_parser.add_argument("--task-key", required=True)
     sync_parser.add_argument("--limit", type=int, default=100)
     sync_parser.add_argument("--max-pages", type=int, default=20)
     sync_parser.add_argument("--after", type=str, default=None)
     sync_parser.add_argument("--output", type=Path, default=None)
+
+    verify_parser = subparsers.add_parser(
+        "factory-verify",
+        help="Verify live Factory agents, logins, and records against an overlay.",
+    )
+    verify_parser.add_argument("overlay_path", type=Path)
+    verify_parser.add_argument("--server-url", type=str, default=None)
+    verify_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
+    verify_parser.add_argument("--limit", type=int, default=50)
+    verify_parser.add_argument("--plugin-dir", type=Path, default=None)
+    verify_parser.add_argument("--include-optional", action="store_true")
+    verify_parser.add_argument("--allow-plugin-refs", action="store_true")
+    verify_parser.add_argument("--strict", action="store_true")
 
     cycle_parser = subparsers.add_parser(
         "run-cycle",
@@ -434,16 +462,29 @@ def _handle_factory_import(
     return 0
 
 
+def _parse_types_arg(raw_types: str | None) -> tuple[str, ...] | None:
+    if raw_types is None:
+        return None
+    parts = tuple(item.strip() for item in raw_types.split(",") if item.strip())
+    return parts or None
+
+
 def _handle_factory_sync(
     server_url: str | None,
     token_env: str,
-    slot_id: str,
+    slot_id: str | None,
     policy_id: str,
     task_key: str,
     limit: int,
     max_pages: int,
     after: str | None,
     output: Path | None,
+    overlay_path: Path | None = None,
+    plugin_dir: Path | None = None,
+    include_optional: bool = False,
+    allow_plugin_refs: bool = False,
+    agent: str | None = None,
+    raw_types: str | None = None,
 ) -> int:
     try:
         resolved_url = (
@@ -451,22 +492,140 @@ def _handle_factory_sync(
         )
         if not resolved_url:
             raise ContractError("server_url or FACTORY_SERVER_URL environment variable is required")
-        if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
-            raise ContractError("slot_id, policy_id, and task_key must be non-empty")
+        if slot_id is None and overlay_path is None:
+            raise ContractError("either --slot-id or --overlay is required")
+        if slot_id is not None and not slot_id.strip():
+            raise ContractError("slot_id must be non-empty")
+        if not policy_id.strip() or not task_key.strip():
+            raise ContractError("policy_id and task_key must be non-empty")
 
         client = FactoryApiClient(
-            FactoryClientConfig(server_url=resolved_url, token_env=token_env or None)
+            FactoryClientConfig(
+                server_url=resolved_url,
+                token_env=token_env or None,
+                max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
+            )
         )
-        raw_records = client.fetch_all_records(limit=limit, max_pages=max_pages, after=after)
+        agent_slot_map: dict[str, SlotId] = {}
+        fallback_slot_id: SlotId
+        if overlay_path is not None:
+            overlay = parse_overlay_config(parse_json_file(overlay_path))
+            registry = create_default_registry(
+                include_optional=include_optional,
+                plugin_dir=plugin_dir,
+            )
+            enabled_slots = [
+                sid for sid in sorted(overlay.slots.keys(), key=str) if overlay.slots[sid].enabled
+            ]
+            if not enabled_slots:
+                raise ContractError("overlay defines no enabled slots")
+            try:
+                agents = client.list_agents()
+            except ContractError as exc:
+                if "HTTP 404" in str(exc):
+                    agents = ()
+                else:
+                    raise
+            agent_slot_map = map_agents_to_slots(
+                agents,
+                overlay,
+                registry=registry,
+                load_plugins=allow_plugin_refs,
+            )
+            fallback_slot_id = SlotId(slot_id) if slot_id is not None else enabled_slots[0]
+        else:
+            assert slot_id is not None
+            fallback_slot_id = SlotId(slot_id)
+
+        raw_records = client.fetch_all_records(
+            limit=limit,
+            max_pages=max_pages,
+            after=after,
+            agent=agent,
+            types=_parse_types_arg(raw_types),
+        )
         result = convert_factory_records(
             raw_records,
-            slot_id=SlotId(slot_id),
+            slot_id=fallback_slot_id,
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
+            agent_slot_map=agent_slot_map or None,
         )
         _write_converted_records(result, output)
     except (ContractError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _handle_factory_verify(
+    overlay_path: Path,
+    server_url: str | None,
+    token_env: str,
+    limit: int,
+    plugin_dir: Path | None,
+    include_optional: bool,
+    allow_plugin_refs: bool,
+    strict: bool,
+) -> int:
+    try:
+        resolved_url = (
+            server_url if server_url is not None else os.environ.get("FACTORY_SERVER_URL")
+        )
+        if not resolved_url:
+            raise ContractError("server_url or FACTORY_SERVER_URL environment variable is required")
+        overlay = parse_overlay_config(parse_json_file(overlay_path))
+        registry = create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        client = FactoryApiClient(
+            FactoryClientConfig(
+                server_url=resolved_url,
+                token_env=token_env or None,
+                max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
+            )
+        )
+        report = verify_factory_live(
+            client,
+            overlay,
+            registry=registry,
+            load_plugins=allow_plugin_refs,
+            record_limit=limit,
+        )
+    except ContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "overlay_id": overlay.overlay_id,
+        "ok": report.ok,
+        "agents_count": report.agents_count,
+        "active_harnesses": list(report.active_harnesses),
+        "expected_harnesses": list(report.expected_harnesses),
+        "missing_harnesses": list(report.missing_harnesses),
+        "unexpected_disabled_harnesses": list(report.unexpected_disabled_harnesses),
+        "mapped_agents": {k: str(v) for k, v in report.mapped_agents.items()},
+        "logins": [
+            {
+                "id": login.login_id,
+                "harness": login.harness,
+                "group": login.group,
+                "state": login.state_type,
+                "why": login.why,
+            }
+            for login in report.logins
+        ],
+        "records_fetched": report.records_fetched,
+        "converted_trajectories": report.converted_trajectories,
+        "skipped_deltas": report.skipped_deltas,
+        "deduplicated_events": report.deduplicated_events,
+        "fallback_triggers": list(report.fallback_triggers),
+    }
+    print(json.dumps(payload))
+    if report.unexpected_disabled_harnesses:
+        return 2
+    if strict and not report.ok:
         return 2
     return 0
 
@@ -507,12 +666,31 @@ def _handle_run_cycle(
         )
         now_dt = _parse_rfc3339_now(raw_now)
         raw_records: Sequence[Mapping[str, object]] = ()
+        agent_slot_map: dict[str, SlotId] = {}
         if factory_records_path is not None:
             raw_records = _read_ndjson_records(factory_records_path)
         elif server_url is not None:
             client = FactoryApiClient(
-                FactoryClientConfig(server_url=server_url, token_env=token_env or None)
+                FactoryClientConfig(
+                    server_url=server_url,
+                    token_env=token_env or None,
+                    max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
+                )
             )
+            if overlay is not None:
+                try:
+                    agents = client.list_agents()
+                except ContractError as exc:
+                    if "HTTP 404" in str(exc):
+                        agents = ()
+                    else:
+                        raise
+                agent_slot_map = map_agents_to_slots(
+                    agents,
+                    overlay,
+                    registry=registry,
+                    load_plugins=allow_plugin_refs,
+                )
             raw_records = client.fetch_all_records()
 
         ingest_slot: SlotId | None = None
@@ -535,6 +713,7 @@ def _handle_run_cycle(
             registry=registry,
             load_plugins=allow_plugin_refs,
             raw_factory_records=raw_records,
+            agent_slot_map=agent_slot_map or None,
             ingest_slot_id=ingest_slot,
             ingest_task_key=ingest_task,
             now=now_dt,
@@ -712,13 +891,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "factory-sync":
         sync_url: str | None = args.server_url
         sync_token_env: str = args.token_env
-        sync_slot: str = args.slot_id
+        sync_slot: str | None = args.slot_id
         sync_policy: str = args.policy_id
         sync_task: str = args.task_key
         sync_limit: int = args.limit
         sync_pages: int = args.max_pages
         sync_after: str | None = args.after
         sync_output: Path | None = args.output
+        sync_overlay: Path | None = args.overlay
+        sync_plugin_dir: Path | None = args.plugin_dir
+        sync_include_opt: bool = args.include_optional
+        sync_allow_refs: bool = args.allow_plugin_refs
+        sync_agent: str | None = args.agent
+        sync_types: str | None = args.types
         return _handle_factory_sync(
             sync_url,
             sync_token_env,
@@ -729,6 +914,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             sync_pages,
             sync_after,
             sync_output,
+            sync_overlay,
+            sync_plugin_dir,
+            sync_include_opt,
+            sync_allow_refs,
+            sync_agent,
+            sync_types,
+        )
+    if args.command == "factory-verify":
+        v_overlay: Path = args.overlay_path
+        v_url: str | None = args.server_url
+        v_token_env: str = args.token_env
+        v_limit: int = args.limit
+        v_plugin_dir: Path | None = args.plugin_dir
+        v_include_opt: bool = args.include_optional
+        v_allow_refs: bool = args.allow_plugin_refs
+        v_strict: bool = args.strict
+        return _handle_factory_verify(
+            v_overlay,
+            v_url,
+            v_token_env,
+            v_limit,
+            v_plugin_dir,
+            v_include_opt,
+            v_allow_refs,
+            v_strict,
         )
     if args.command == "run-cycle":
         c_policy: Path = args.policy_path

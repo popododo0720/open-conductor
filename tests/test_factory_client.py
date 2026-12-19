@@ -10,8 +10,11 @@ from urllib.parse import parse_qs, urlsplit
 from open_conductor.factory_client import (
     FACTORY_MAX_PAGE_BYTES,
     FACTORY_MAX_PATCH_BYTES,
+    FACTORY_MAX_RECORD_PAGE_BYTES,
     FactoryApiClient,
     FactoryClientConfig,
+    parse_factory_agents_response,
+    parse_factory_logins_response,
     parse_factory_records_response,
     parse_sse_record_lines,
     validate_factory_server_url,
@@ -271,3 +274,153 @@ class TestFactoryClient(unittest.TestCase):
             FactoryClientConfig(server_url="https://factory.example.com", token_env="bad_lower")
         with self.assertRaises(ContractError):
             FactoryClientConfig(server_url="https://factory.example.com", timeout_seconds=0.0)
+        with self.assertRaises(ContractError):
+            FactoryClientConfig(
+                server_url="https://factory.example.com",
+                max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES + 1,
+            )
+
+    def test_live_api_record_page_agents_logins_and_filters(self) -> None:
+        captured_queries: list[dict[str, list[str]]] = []
+
+        class _LiveHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                params = parse_qs(parsed.query)
+                if parsed.path == "/api/v1/records":
+                    captured_queries.append(params)
+                    after = params.get("after", [None])[0]
+                    if after is None:
+                        body: dict[str, object] = {
+                            "records": [],
+                            "next": 2,
+                            "end": False,
+                        }
+                    else:
+                        body = {
+                            "records": [
+                                {
+                                    "id": 3,
+                                    "agent": "ag_01",
+                                    "turn": "tu_03",
+                                    "source": "adapter",
+                                    "at": "2026-12-19T11:00:00Z",
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "completed"},
+                                }
+                            ],
+                            "next": 4,
+                            "end": True,
+                        }
+                elif parsed.path == "/api/v1/agents":
+                    after = params.get("after", [None])[0]
+                    if after is None:
+                        body = {
+                            "agents": [
+                                {
+                                    "id": "ag_01",
+                                    "name": "plug-codex",
+                                    "harness": "codex",
+                                    "model": "default",
+                                    "grants": {"secret_refs": [], "login_group": "grp-codex"},
+                                }
+                            ],
+                            "after": "",
+                            "name": "",
+                            "next": "ag_01",
+                            "end": False,
+                        }
+                    else:
+                        body = {
+                            "agents": [
+                                {
+                                    "id": "ag_02",
+                                    "name": "plug-pi",
+                                    "harness": "pi",
+                                    "model": "deepseek/deepseek-chat",
+                                    "deleted_at": "2026-12-19T11:01:00Z",
+                                }
+                            ],
+                            "after": "ag_01",
+                            "name": "",
+                            "next": "ag_02",
+                            "end": True,
+                        }
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_01",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "needs_human", "why": "missing_credential"},
+                            }
+                        ]
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LiveHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                    max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
+                )
+            )
+            records = client.fetch_all_records(
+                limit=10,
+                max_pages=5,
+                agent="ag_01",
+                types=("step_end", "turn_end"),
+            )
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["id"], 3)
+            self.assertEqual(captured_queries[0]["agent"], ["ag_01"])
+            self.assertEqual(captured_queries[0]["types"], ["step_end,turn_end"])
+            self.assertEqual(captured_queries[1]["after"], ["2"])
+
+            agents = client.list_agents(limit=1, max_pages=5)
+            self.assertEqual(len(agents), 2)
+            self.assertEqual(agents[0].login_group, "grp-codex")
+            self.assertFalse(agents[0].deleted)
+            self.assertTrue(agents[1].deleted)
+
+            logins = client.list_logins()
+            self.assertEqual(len(logins), 1)
+            self.assertEqual(logins[0].state_type, "needs_human")
+            self.assertEqual(logins[0].why, "missing_credential")
+
+            parsed_page = parse_factory_records_response(
+                json.dumps({"records": [], "next": 5, "end": False}).encode("utf-8")
+            )
+            self.assertFalse(parsed_page.end)
+            self.assertEqual(parsed_page.next_cursor, "5")
+
+            with self.assertRaises(ContractError):
+                parse_factory_records_response(
+                    json.dumps({"records": [], "next": True, "end": False}).encode("utf-8")
+                )
+            with self.assertRaises(ContractError):
+                parse_factory_agents_response(b'{"agents": "bad"}')
+            with self.assertRaises(ContractError):
+                parse_factory_logins_response(
+                    b'{"logins": [{"id": "lg_1", "harness": "codex", "group": "g", "state": {}}]}'
+                )
+        finally:
+            server.shutdown()
+            server.server_close()

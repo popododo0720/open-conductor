@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "policy_id": "ucb1-multi-v1",
+  "exploration_c": 1.414,
+  "slots": [
+    {
+      "slot_id": "slot-codex",
+      "priority": 1,
+      "max_consecutive_failures": 3,
+      "cooldown_seconds": 60,
+      "rate_limit_backoff_seconds": 30
+    },
+    {
+      "slot_id": "slot-antigravity",
+      "priority": 2,
+      "max_consecutive_failures": 3,
+      "cooldown_seconds": 60,
+      "rate_limit_backoff_seconds": 30
+    },
+    {
+      "slot_id": "slot-opencode",
+      "priority": 3,
+      "max_consecutive_failures": 3,
+      "cooldown_seconds": 60,
+      "rate_limit_backoff_seconds": 30
+    },
+    {
+      "slot_id": "slot-pi",
+      "priority": 4,
+      "max_consecutive_failures": 3,
+      "cooldown_seconds": 60,
+      "rate_limit_backoff_seconds": 30
+    },
+    {
+      "slot_id": "slot-claude",
+      "priority": 5,
+      "max_consecutive_failures": 3,
+      "cooldown_seconds": 60,
+      "rate_limit_backoff_seconds": 30
+    }
+  ],
+  "fallback_order": [
+    "slot-codex",
+    "slot-antigravity",
+    "slot-opencode",
+    "slot-pi",
+    "slot-claude"
+  ]
+}

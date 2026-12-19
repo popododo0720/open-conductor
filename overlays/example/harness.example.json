@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "parts": {
+    "instructions": "AGENTS.md",
+    "skills": ".agents/skills",
+    "tools": "harness/tools.json",
+    "hooks": "harness/hooks.json",
+    "eval_gates": "harness/eval_gates.json",
+    "routing_policy": "harness/routing_policy.json",
+    "pitfalls": "PITFALLS.md",
+    "runbook": "RUNBOOK.md"
+  },
+  "compaction": {
+    "prune_after_days": 30,
+    "pitfalls_file": "PITFALLS.md",
+    "runbook_file": "RUNBOOK.md"
+  },
+  "evolution": {
+    "golden_min_pass_rate": 0.95,
+    "holdout_min_pass_rate": 0.9,
+    "max_regression_delta": 0.02
+  }
+}

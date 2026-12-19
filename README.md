@@ -43,7 +43,8 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `compact`: run idempotent daily sleep-time compaction on `PITFALLS.md` and `RUNBOOK.md`.
 - `replay-evolution`: execute $0 Dream-RSI offline replay and propose Harness^2 mutations.
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
-- `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault.
+- `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault, with optional `--overlay` multi-agent slot mapping.
+- `factory-verify`: verify live Factory agents, logins, and records against an overlay configuration (supports `--strict`).
 - `run-cycle`: execute one end-to-end cycle (optional sync/import, 3x admission, overlay-gated UCB1 selection, sleep compaction, and $0 Dream-RSI evolution).
 - `adapters list|inspect|check|export-factory`: discover, inspect, validate env readiness (without printing secrets), and export enabled slots to strict `factoryd` `{image, adapter, keeper?}` harness entries.
 
@@ -54,7 +55,7 @@ All agent integrations sit behind the `AgentAdapter` protocol and `AdapterRegist
 - **Default built-in adapters**: `codex-cli-v1`, `antigravity-cli-v1`, `opencode-cli-v1`, `pi-sdk-v1`, `http-chat-v1`, and `local-process-v1`.
 - **Isolated optional adapter**: `claude-cli-v1` lives in `open_conductor.adapters.optional_claude` (`optional_separate: true`) and is excluded by default unless loaded with `--include-optional` or `--allow-plugin-refs`.
 - **Dynamic plugins**: register drop-in adapters via Python entry points (`open_conductor.adapters`), `*.adapter.json` manifests (`--plugin-dir`), or `AdapterRegistry.swap(...)` for atomic replacement.
-- **Multi-agent example**: see `overlays/example/multi-agent.overlay.example.json` (with `slot-claude` disabled by default).
+- **Multi-agent example**: see `overlays/example/multi-agent.overlay.example.json` (with `slot-claude` disabled by default), `overlays/example/multi-agent.policy.example.json`, and `overlays/example/harness.example.json`.
 
 ## Running Without a Local Inference Server
 
