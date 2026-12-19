@@ -251,6 +251,7 @@ class TestAdapters(unittest.TestCase):
         env = {
             "CONDUCTOR_CODEX_MODEL": "codex-slot-tier",
             "CONDUCTOR_AGY_MODEL": "agy-slot-tier",
+            "CONDUCTOR_OMO_MODEL": "omo-slot-tier",
             "CONDUCTOR_PI_ENDPOINT": "https://api.example.com/v1",
             "CONDUCTOR_PI_MODEL": "provider/model-tier",
             "CONDUCTOR_PI_API_KEY": secret_sentinel,
@@ -259,6 +260,7 @@ class TestAdapters(unittest.TestCase):
         by_slot = {str(item.slot_id): item for item in items}
         self.assertEqual(by_slot["slot-codex"].status, AdapterHealthStatus.READY)
         self.assertEqual(by_slot["slot-antigravity"].status, AdapterHealthStatus.READY)
+        self.assertEqual(by_slot["slot-opencode"].status, AdapterHealthStatus.READY)
         self.assertEqual(by_slot["slot-pi"].status, AdapterHealthStatus.READY)
         self.assertEqual(by_slot["slot-claude"].status, AdapterHealthStatus.DISABLED)
         self.assertFalse(by_slot["slot-claude"].enabled)
@@ -268,9 +270,9 @@ class TestAdapters(unittest.TestCase):
         self.assertNotIn(secret_sentinel, serialized_items)
 
         harnesses = reg.project_overlay_to_factoryd(overlay, env=env)
-        self.assertEqual(set(harnesses.keys()), {"codex", "agy", "pi"})
+        self.assertEqual(set(harnesses.keys()), {"codex", "agy", "omo", "pi"})
         for entry in harnesses.values():
-            self.assertEqual(set(entry.keys()), {"image", "adapter"})
+            self.assertEqual(set(entry.keys()), {"image", "adapter", "keeper"})
 
         missing_env_items = reg.check_overlay(overlay, env={})
         missing_by_slot = {str(item.slot_id): item for item in missing_env_items}
@@ -286,10 +288,8 @@ class TestAdapters(unittest.TestCase):
             api_key_env=None,
             adapter="claude-cli-v1",
             enabled=True,
-            harness_name="claude",
             plugin_ref="open_conductor.adapters.optional_claude:create_adapter",
             factory_image="ghcr.io/example/factory-harness-claude:v1",
-            factory_adapter=("/harness/claude/adapter",),
         )
         enabled_overlay = OverlayConfig(
             schema_version="1.0",
@@ -317,6 +317,84 @@ class TestAdapters(unittest.TestCase):
             env={"CONDUCTOR_CLAUDE_MODEL": "tier-c"},
         )
         self.assertEqual(set(exported_with_claude.keys()), {"claude"})
+        self.assertEqual(
+            exported_with_claude["claude"]["adapter"],
+            ["/opt/factory-harness/plugin", "run", "claude-cli-v1", "--include-optional"],
+        )
+        self.assertEqual(
+            exported_with_claude["claude"]["keeper"],
+            ["/opt/factory-harness/plugin", "keeper", "claude-cli-v1", "--include-optional"],
+        )
+
+    def test_factory_plugin_defaults_and_keeper_export(self) -> None:
+        reg = create_default_registry(include_optional=True, discover_entry_points=False)
+        expected = {
+            "codex-cli-v1": ("codex", False),
+            "antigravity-cli-v1": ("agy", False),
+            "opencode-cli-v1": ("omo", False),
+            "pi-sdk-v1": ("pi", False),
+            "claude-cli-v1": ("claude", True),
+        }
+        plugin_bin = "/opt/factory-harness/plugin"
+        for adapter_id, (harness_name, is_opt) in expected.items():
+            desc = reg.get(adapter_id).descriptor
+            opt_flags = ("--include-optional",) if is_opt else ()
+            self.assertEqual(desc.default_harness_name, harness_name)
+            self.assertEqual(
+                desc.default_adapter_cmd,
+                (plugin_bin, "run", adapter_id, *opt_flags),
+            )
+            self.assertEqual(
+                desc.default_keeper_cmd,
+                (plugin_bin, "keeper", adapter_id, *opt_flags),
+            )
+            as_dict = desc.to_dict()
+            self.assertEqual(as_dict["default_harness_name"], harness_name)
+            self.assertEqual(
+                as_dict["default_keeper_cmd"],
+                [plugin_bin, "keeper", adapter_id, *opt_flags],
+            )
+
+        minimal_overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="minimal-defaults",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-antigravity"): LocalSlotBinding(
+                        endpoint_ref="cli://antigravity",
+                        model_ref="${CONDUCTOR_AGY_MODEL}",
+                        api_key_env=None,
+                        adapter="antigravity-cli-v1",
+                        factory_image="ghcr.io/example/factory-harness-cli:v1",
+                    ),
+                    SlotId("slot-opencode"): LocalSlotBinding(
+                        endpoint_ref="cli://opencode",
+                        model_ref="${CONDUCTOR_OMO_MODEL}",
+                        api_key_env=None,
+                        adapter="opencode-cli-v1",
+                        factory_image="ghcr.io/example/factory-harness-cli:v1",
+                    ),
+                }
+            ),
+        )
+        exported = reg.project_overlay_to_factoryd(minimal_overlay, env={})
+        self.assertEqual(set(exported.keys()), {"agy", "omo"})
+        self.assertEqual(
+            exported["agy"],
+            {
+                "image": "ghcr.io/example/factory-harness-cli:v1",
+                "adapter": [plugin_bin, "run", "antigravity-cli-v1"],
+                "keeper": [plugin_bin, "keeper", "antigravity-cli-v1"],
+            },
+        )
+        self.assertEqual(
+            exported["omo"],
+            {
+                "image": "ghcr.io/example/factory-harness-cli:v1",
+                "adapter": [plugin_bin, "run", "opencode-cli-v1"],
+                "keeper": [plugin_bin, "keeper", "opencode-cli-v1"],
+            },
+        )
 
     def test_pi_adapter_validates_provider_prefix(self) -> None:
         reg = create_default_registry(discover_entry_points=False)

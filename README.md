@@ -17,7 +17,7 @@ Self-improving routing, memory compaction, and harness evolution pipeline for co
 5. **Daily Sleep-Time Compaction**: updates the 8 Git harness parts, `PITFALLS.md`, and `RUNBOOK.md`, and idempotently prunes stale entries past 30 days.
 6. **Weekly Evolution Engine**: runs $0 offline Dream-RSI replay, Harness^2 optimization across all 8 parts, Propose-Probe-Compose, and Golden + hidden Holdout gates.
 7. **Conditional Replacement**: triggers Render & Delta-Filtered LoRA re-distillation only when threshold gates fire, with automated canary rollback.
-8. **Factory Integration Adapter**: converts Factory append-only event streams (`ReplayKey`, `BlobRef`, multi-attempt `turn_id`) into scrubbed Vault trajectories, emits same-harness `AgentPatch` payloads, and projects strict `{image, adapter}` harness entries.
+8. **Factory Integration Adapter**: converts Factory append-only event streams (`ReplayKey`, `BlobRef`, multi-attempt `turn_id`) into scrubbed Vault trajectories, emits same-harness `AgentPatch` payloads, and projects strict `{image, adapter, keeper?}` harness entries.
 
 ## Quickstart
 
@@ -35,7 +35,7 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 
 ## CLI Subcommands
 
-- `validate-contract`: validate `trajectory`, `router-policy`, `harness-config`, or `overlay` JSON payloads.
+- `validate-contract`: validate `trajectory`, `router-policy`, `harness-config`, `overlay`, or `adapter-plugin` JSON payloads.
 - `scrub-trajectory`: redact secrets/PII/non-public hosts and emit scrubbed trajectory JSON.
 - `vault-stats`: report record counts, 3x-admitted count, Dream-RSI root count, and per-slot distribution.
 - `filter-vault`: export only 3x-admitted scrubbed records from a Vault JSONL file.
@@ -45,7 +45,7 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
 - `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault.
 - `run-cycle`: execute one end-to-end cycle (optional sync/import, 3x admission, overlay-gated UCB1 selection, sleep compaction, and $0 Dream-RSI evolution).
-- `adapters list|inspect|check|export-factory`: discover, inspect, validate env readiness (without printing secrets), and export enabled slots to strict `factoryd` `{image, adapter}` harness entries.
+- `adapters list|inspect|check|export-factory`: discover, inspect, validate env readiness (without printing secrets), and export enabled slots to strict `factoryd` `{image, adapter, keeper?}` harness entries.
 
 ## Pluggable Agent Adapter Architecture
 

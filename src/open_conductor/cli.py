@@ -184,7 +184,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     adapters_export = adapters_sub.add_parser(
         "export-factory",
-        help="Export enabled overlay bindings as strict factoryd {image, adapter} harnesses.",
+        help="Export enabled overlay bindings as strict factoryd {image, adapter, keeper?}.",
     )
     adapters_export.add_argument("overlay_path", type=Path)
     adapters_export.add_argument("--include-optional", action="store_true")
