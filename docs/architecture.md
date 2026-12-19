@@ -36,6 +36,7 @@ flowchart LR
 | `contracts/trajectory.schema.json` | Model-agnostic run + Dream-RSI lineage + step telemetry + 3x filter flags | Vault (`T03`), Filter (`T04`), Evolution (`T07`), Factory adapter (`T09`) |
 | `contracts/router_policy.schema.json` | UCB1 `exploration_c`, abstract slot circuit-breaker limits, fallback order | UCB1 Router (`T05`), Evolution (`T07`), Factory router hook (`T09`) |
 | `contracts/harness_config.schema.json` | 8 Git harness part paths, 30d compaction policy, Golden/Holdout gate thresholds | Sleep-Time Compaction (`T06`), Weekly Evolution (`T07`), Factory config (`T09`) |
+| `contracts/adapter_plugin.schema.json` | Pluggable adapter manifest (`adapter_id`, `harness_family`, `auth_mode`, `optional_separate`, `entry_point`) | Adapter Registry (`T11`), Overlay checks, Factory export |
 
 ## The 8 Git Harness Parts
 
@@ -65,4 +66,11 @@ Concurrent and stateful protocols are specified in TLA+ (`specs/*.tla`) and veri
 - **Live HTTP/SSE Bridge (`open_conductor.factory_client`)**: uses Python stdlib HTTP client to paginate `GET /api/v1/records` (respecting `limit <= 500` and 1 MiB page caps), parse `GET /api/v1/follow` SSE streams, and issue `PATCH /api/v1/agents/{id}` (`<= 64 KiB`, same-harness only) with scrubbed HTTP error details.
 - **Same-Harness `AgentPatch`**: `build_factory_agent_patch` builds strict `{model, instructions}` patch payloads only within a single harness and rejects cross-harness switches.
 - **Strict `factoryd` Projection**: `project_factoryd_harnesses` exports only `{image, adapter}` keys (without NUL bytes or empty executables) so Open-Conductor metadata stays outside strict `onlyKeys` harness validation.
-- **Overlay-Gated End-to-End Cycle (`open_conductor.pipeline`)**: `filter_policy_by_overlay` and `run_pipeline_cycle` filter routing slots to those bound in `OverlayConfig`, skipping absent local inference slots and local LoRA distillation cleanly while keeping ingestion, admission, compaction, and $0 offline Dream-RSI evolution active.
+- **Overlay-Gated End-to-End Cycle (`open_conductor.pipeline`)**: `filter_policy_by_overlay` and `run_pipeline_cycle` filter routing slots to those bound and enabled in `OverlayConfig`, validate each active slot through `AdapterRegistry`, skip absent or disabled slots cleanly, and keep ingestion, admission, compaction, and $0 offline Dream-RSI evolution active.
+
+## Pluggable Agent Adapter Architecture (`open_conductor.adapters`)
+
+- **Protocol & Base Implementation (`protocol.py`)**: `AgentAdapter` defines the uniform contract (`descriptor`, `validate_binding`, `check_binding`, `resolve_runtime`, `normalize_records`, `build_agent_patch`). `BaseHarnessAdapter` enforces strict BYOM checks and never reads or returns secret values.
+- **Built-in Adapters (`builtins.py`)**: registers `codex-cli-v1`, `antigravity-cli-v1`, `opencode-cli-v1`, `pi-sdk-v1`, `http-chat-v1`, and `local-process-v1` directly in Python so both `PYTHONPATH=src` and installed wheels work identically.
+- **Isolated Optional Adapter (`optional_claude.py`)**: keeps `claude-cli-v1` (`optional_separate: true`) outside the default registry unless explicitly loaded via `include_optional=True` or `--allow-plugin-refs`.
+- **Dynamic Discovery & Atomic Hot-Swap (`registry.py`)**: `AdapterRegistry` supports `register(..., replace=True)`, rollback-safe `swap(...)`, Python entry-point discovery (`open_conductor.adapters`), symlink-safe `*.adapter.json` manifest loading, secret-free readiness checks, and strict `factoryd` `{image, adapter}` export.

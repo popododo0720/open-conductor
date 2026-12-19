@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "overlay_id": "multi-agent-example",
+  "slots": {
+    "slot-codex": {
+      "enabled": true,
+      "endpoint_ref": "cli://codex",
+      "model_ref": "${CONDUCTOR_CODEX_MODEL}",
+      "api_key_env": null,
+      "adapter": "codex-cli-v1",
+      "harness_name": "codex",
+      "factory_image": "ghcr.io/example/factory-harness-codex:v1",
+      "factory_adapter": [
+        "/harness/codex/adapter"
+      ]
+    },
+    "slot-antigravity": {
+      "enabled": true,
+      "endpoint_ref": "cli://antigravity",
+      "model_ref": "${CONDUCTOR_AGY_MODEL}",
+      "api_key_env": null,
+      "adapter": "antigravity-cli-v1",
+      "harness_name": "agy",
+      "factory_image": "ghcr.io/example/factory-harness-omo:v1",
+      "factory_adapter": [
+        "/harness/omo/adapter-agy"
+      ]
+    },
+    "slot-pi": {
+      "enabled": true,
+      "endpoint_ref": "${CONDUCTOR_PI_ENDPOINT}",
+      "model_ref": "${CONDUCTOR_PI_MODEL}",
+      "api_key_env": "CONDUCTOR_PI_API_KEY",
+      "adapter": "pi-sdk-v1",
+      "harness_name": "pi",
+      "factory_image": "ghcr.io/example/factory-harness-pi:v1",
+      "factory_adapter": [
+        "/harness/pi/adapter"
+      ],
+      "options": {
+        "provider_prefix": "openai-compat"
+      }
+    },
+    "slot-claude": {
+      "enabled": false,
+      "endpoint_ref": "cli://claude",
+      "model_ref": "${CONDUCTOR_CLAUDE_MODEL}",
+      "api_key_env": null,
+      "adapter": "claude-cli-v1",
+      "harness_name": "claude",
+      "plugin_ref": "open_conductor.adapters.optional_claude:create_adapter",
+      "factory_image": "ghcr.io/example/factory-harness-claude:v1",
+      "factory_adapter": [
+        "/harness/claude/adapter"
+      ]
+    }
+  }
+}

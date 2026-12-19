@@ -17,6 +17,7 @@ from open_conductor import (
     TaskKey,
     TrajectoryRecord,
     load_contract_schema,
+    parse_adapter_plugin_manifest,
     parse_harness_config,
     parse_json_file,
     parse_overlay_config,
@@ -126,7 +127,7 @@ def _sample_harness_config() -> dict[str, object]:
 class TestContracts(unittest.TestCase):
     def test_load_all_contract_schemas(self) -> None:
         expected_schema = "https://json-schema.org/draft/2020-12/schema"
-        for name in ("trajectory", "router_policy", "harness_config"):
+        for name in ("trajectory", "router_policy", "harness_config", "adapter_plugin"):
             schema = load_contract_schema(name, contracts_dir=REPO_ROOT / "contracts")
             self.assertEqual(schema.get("$schema"), expected_schema)
             self.assertEqual(schema.get("type"), "object")
@@ -345,3 +346,37 @@ class TestContracts(unittest.TestCase):
 
         record: TrajectoryRecord = parse_trajectory_record(_sample_trajectory())
         self.assertTrue(record.scrubbed)
+
+    def test_parse_multi_agent_overlay_and_adapter_manifest(self) -> None:
+        multi_path = REPO_ROOT / "overlays" / "example" / "multi-agent.overlay.example.json"
+        overlay = parse_overlay_config(parse_json_file(multi_path))
+        self.assertTrue(overlay.slots[SlotId("slot-codex")].enabled)
+        self.assertTrue(overlay.slots[SlotId("slot-antigravity")].enabled)
+        self.assertTrue(overlay.slots[SlotId("slot-pi")].enabled)
+        self.assertFalse(overlay.slots[SlotId("slot-claude")].enabled)
+
+        valid_manifest: dict[str, object] = {
+            "schema_version": "1.0",
+            "adapter_id": "custom-cli-v1",
+            "harness_family": "custom",
+            "protocol_version": 1,
+            "auth_mode": "oauth_subscription",
+            "optional_separate": False,
+            "capabilities": ["streaming", "tool_calls"],
+            "entry_point": "my_pkg.adapter:create_adapter",
+            "default_adapter_cmd": ["/harness/custom/adapter"],
+            "required_env_vars": ["CUSTOM_MODEL_REF"],
+            "description": "Custom adapter manifest.",
+        }
+        parsed = parse_adapter_plugin_manifest(valid_manifest)
+        self.assertEqual(str(parsed.adapter_id), "custom-cli-v1")
+
+        bad_entry = dict(valid_manifest)
+        bad_entry["entry_point"] = "not-a-valid-ref"
+        with self.assertRaises(ContractError):
+            parse_adapter_plugin_manifest(bad_entry)
+
+        dup_caps = dict(valid_manifest)
+        dup_caps["capabilities"] = ["streaming", "streaming"]
+        with self.assertRaises(ContractError):
+            parse_adapter_plugin_manifest(dup_caps)

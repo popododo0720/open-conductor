@@ -14,6 +14,10 @@ from types import MappingProxyType
 
 from open_conductor.scrubber import RedactionFinding, check_byom_hygiene, scrub_mapping
 from open_conductor.types import (
+    AdapterAuthMode,
+    AdapterCapability,
+    AdapterId,
+    AdapterPluginManifest,
     AttemptId,
     CompactionConfig,
     ContractError,
@@ -40,6 +44,8 @@ SCHEMA_VERSION = "1.0"
 _SLOT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _ENV_REF_RE = re.compile(r"^\$\{[A-Z][A-Z0-9_]{1,63}\}$")
+_CLI_ENDPOINT_RE = re.compile(r"^cli://[a-z][a-z0-9_-]{1,63}$")
+_ENTRY_POINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
 
 _TRAJECTORY_KEYS = frozenset(
     {
@@ -81,7 +87,25 @@ _EVOLUTION_KEYS = frozenset(
     {"golden_min_pass_rate", "holdout_min_pass_rate", "max_regression_delta"}
 )
 _OVERLAY_KEYS = frozenset({"schema_version", "overlay_id", "slots"})
-_OVERLAY_SLOT_KEYS = frozenset({"endpoint_ref", "model_ref", "api_key_env", "adapter"})
+_OVERLAY_SLOT_REQUIRED_KEYS = frozenset({"endpoint_ref", "model_ref", "api_key_env", "adapter"})
+_OVERLAY_SLOT_OPTIONAL_KEYS = frozenset(
+    {"enabled", "harness_name", "plugin_ref", "factory_image", "factory_adapter", "options"}
+)
+_ADAPTER_MANIFEST_REQUIRED_KEYS = frozenset(
+    {
+        "schema_version",
+        "adapter_id",
+        "harness_family",
+        "protocol_version",
+        "auth_mode",
+        "optional_separate",
+        "capabilities",
+        "entry_point",
+    }
+)
+_ADAPTER_MANIFEST_OPTIONAL_KEYS = frozenset(
+    {"default_adapter_cmd", "required_env_vars", "description"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +457,35 @@ def parse_harness_config(raw: Mapping[str, object]) -> HarnessConfig:
     )
 
 
+def _require_allowed_keys(
+    data: Mapping[str, object],
+    required: frozenset[str],
+    optional: frozenset[str],
+    field: str,
+) -> None:
+    actual = frozenset(data.keys())
+    missing = sorted(required - actual)
+    extra = sorted(actual - (required | optional))
+    if missing:
+        raise ContractError(f"{field}: missing required keys: {', '.join(missing)}")
+    if extra:
+        raise ContractError(f"{field}: unexpected keys: {', '.join(extra)}")
+
+
+def _parse_adapter_command(value: object, field: str) -> tuple[str, ...]:
+    raw_cmd = _require_sequence(value, field)
+    if not raw_cmd:
+        raise ContractError(f"{field}: must contain at least one element")
+    parsed: list[str] = []
+    for idx, item in enumerate(raw_cmd):
+        if not isinstance(item, str) or "\x00" in item:
+            raise ContractError(f"{field}[{idx}]: expected string without NUL")
+        if idx == 0 and not item.strip():
+            raise ContractError(f"{field}[0]: executable must be non-empty")
+        parsed.append(item)
+    return tuple(parsed)
+
+
 def parse_overlay_config(raw: Mapping[str, object]) -> OverlayConfig:
     """Validate and parse a local overlay JSON mapping with BYOM/BYOS hygiene rules."""
     data = _require_mapping(raw, "overlay")
@@ -448,12 +501,18 @@ def parse_overlay_config(raw: Mapping[str, object]) -> OverlayConfig:
         slot_id = _require_slot_id(raw_slot_id, f"overlay.slots.{raw_slot_id}")
         field = f"overlay.slots.{slot_id}"
         binding = _require_mapping(raw_binding, field)
-        _require_exact_keys(binding, _OVERLAY_SLOT_KEYS, field)
+        _require_allowed_keys(
+            binding, _OVERLAY_SLOT_REQUIRED_KEYS, _OVERLAY_SLOT_OPTIONAL_KEYS, field
+        )
 
         endpoint_ref = _require_str(binding["endpoint_ref"], f"{field}.endpoint_ref")
-        if _ENV_REF_RE.fullmatch(endpoint_ref) is None and not endpoint_ref.startswith("https://"):
+        if (
+            _ENV_REF_RE.fullmatch(endpoint_ref) is None
+            and not endpoint_ref.startswith("https://")
+            and _CLI_ENDPOINT_RE.fullmatch(endpoint_ref) is None
+        ):
             raise ContractError(
-                f"{field}.endpoint_ref: must be an ${{ENV_VAR}} reference or https:// URL"
+                f"{field}.endpoint_ref: must be an ${{ENV_VAR}} ref, https:// URL, or cli:// ref"
             )
 
         model_ref = _require_str(binding["model_ref"], f"{field}.model_ref")
@@ -468,17 +527,170 @@ def parse_overlay_config(raw: Mapping[str, object]) -> OverlayConfig:
         if _SLOT_ID_RE.fullmatch(adapter) is None:
             raise ContractError(f"{field}.adapter: invalid adapter identifier {adapter!r}")
 
+        enabled = (
+            _require_bool(binding["enabled"], f"{field}.enabled")
+            if "enabled" in binding
+            else True
+        )
+
+        harness_name: str | None = None
+        if "harness_name" in binding and binding["harness_name"] is not None:
+            raw_harness = _require_str(binding["harness_name"], f"{field}.harness_name")
+            if _SLOT_ID_RE.fullmatch(raw_harness) is None:
+                raise ContractError(
+                    f"{field}.harness_name: invalid harness name {raw_harness!r}"
+                )
+            harness_name = raw_harness
+
+        plugin_ref: str | None = None
+        if "plugin_ref" in binding and binding["plugin_ref"] is not None:
+            raw_plugin_ref = _require_str(binding["plugin_ref"], f"{field}.plugin_ref")
+            if _ENTRY_POINT_RE.fullmatch(raw_plugin_ref) is None:
+                raise ContractError(
+                    f"{field}.plugin_ref: expected 'module.path:attribute' entry point"
+                )
+            plugin_ref = raw_plugin_ref
+
+        factory_image: str | None = None
+        if "factory_image" in binding and binding["factory_image"] is not None:
+            raw_image = _require_str(binding["factory_image"], f"{field}.factory_image")
+            if "\x00" in raw_image or any(ch.isspace() for ch in raw_image):
+                raise ContractError(
+                    f"{field}.factory_image: image reference cannot contain spaces or NUL"
+                )
+            factory_image = raw_image
+
+        factory_adapter: tuple[str, ...] = ()
+        if "factory_adapter" in binding and binding["factory_adapter"] is not None:
+            raw_cmd = _require_sequence(binding["factory_adapter"], f"{field}.factory_adapter")
+            if raw_cmd:
+                factory_adapter = _parse_adapter_command(raw_cmd, f"{field}.factory_adapter")
+
+        options: Mapping[str, PolicyParamValue] = MappingProxyType({})
+        if "options" in binding and binding["options"] is not None:
+            options = _parse_policy_params(binding["options"], f"{field}.options")
+
         slots[slot_id] = LocalSlotBinding(
             endpoint_ref=endpoint_ref,
             model_ref=model_ref,
             api_key_env=api_key_env,
             adapter=adapter,
+            enabled=enabled,
+            harness_name=harness_name,
+            plugin_ref=plugin_ref,
+            factory_image=factory_image,
+            factory_adapter=factory_adapter,
+            options=options,
         )
 
     return OverlayConfig(
         schema_version=_require_schema_version(data["schema_version"], "overlay.schema_version"),
         overlay_id=_require_str(data["overlay_id"], "overlay.overlay_id"),
         slots=MappingProxyType(slots),
+    )
+
+
+def parse_adapter_plugin_manifest(raw: Mapping[str, object]) -> AdapterPluginManifest:
+    """Validate and parse an adapter plugin manifest into an immutable AdapterPluginManifest."""
+    data = _require_mapping(raw, "adapter_plugin")
+    _require_allowed_keys(
+        data, _ADAPTER_MANIFEST_REQUIRED_KEYS, _ADAPTER_MANIFEST_OPTIONAL_KEYS, "adapter_plugin"
+    )
+    validate_public_hygiene(data, field="adapter_plugin")
+
+    raw_adapter_id = _require_str(data["adapter_id"], "adapter_plugin.adapter_id")
+    if _SLOT_ID_RE.fullmatch(raw_adapter_id) is None:
+        raise ContractError(f"adapter_plugin.adapter_id: invalid identifier {raw_adapter_id!r}")
+
+    harness_family = _require_str(data["harness_family"], "adapter_plugin.harness_family")
+    if _SLOT_ID_RE.fullmatch(harness_family) is None:
+        raise ContractError(
+            f"adapter_plugin.harness_family: invalid identifier {harness_family!r}"
+        )
+
+    protocol_version = _require_int(
+        data["protocol_version"], "adapter_plugin.protocol_version", minimum=1
+    )
+
+    raw_auth_mode = _require_str(data["auth_mode"], "adapter_plugin.auth_mode")
+    try:
+        auth_mode = AdapterAuthMode(raw_auth_mode)
+    except ValueError as exc:
+        raise ContractError(
+            f"adapter_plugin.auth_mode: unsupported auth mode {raw_auth_mode!r}"
+        ) from exc
+
+    optional_separate = _require_bool(
+        data["optional_separate"], "adapter_plugin.optional_separate"
+    )
+
+    raw_caps = _require_sequence(data["capabilities"], "adapter_plugin.capabilities")
+    capabilities: list[AdapterCapability] = []
+    seen_caps: set[AdapterCapability] = set()
+    for idx, raw_cap in enumerate(raw_caps):
+        cap_str = _require_str(raw_cap, f"adapter_plugin.capabilities[{idx}]")
+        try:
+            cap = AdapterCapability(cap_str)
+        except ValueError as exc:
+            raise ContractError(
+                f"adapter_plugin.capabilities[{idx}]: unsupported capability {cap_str!r}"
+            ) from exc
+        if cap in seen_caps:
+            raise ContractError(
+                f"adapter_plugin.capabilities[{idx}]: duplicate capability {cap_str!r}"
+            )
+        seen_caps.add(cap)
+        capabilities.append(cap)
+
+    entry_point = _require_str(data["entry_point"], "adapter_plugin.entry_point")
+    if _ENTRY_POINT_RE.fullmatch(entry_point) is None:
+        raise ContractError(
+            "adapter_plugin.entry_point: expected 'module.path:attribute' entry point"
+        )
+
+    default_adapter_cmd: tuple[str, ...] = ()
+    if "default_adapter_cmd" in data:
+        default_adapter_cmd = _parse_adapter_command(
+            data["default_adapter_cmd"], "adapter_plugin.default_adapter_cmd"
+        )
+
+    required_env_vars: list[str] = []
+    if "required_env_vars" in data:
+        raw_envs = _require_sequence(
+            data["required_env_vars"], "adapter_plugin.required_env_vars"
+        )
+        seen_envs: set[str] = set()
+        for idx, raw_env in enumerate(raw_envs):
+            env_name = _require_str(raw_env, f"adapter_plugin.required_env_vars[{idx}]")
+            if _ENV_NAME_RE.fullmatch(env_name) is None:
+                raise ContractError(
+                    f"adapter_plugin.required_env_vars[{idx}]: invalid env var name {env_name!r}"
+                )
+            if env_name in seen_envs:
+                raise ContractError(
+                    f"adapter_plugin.required_env_vars[{idx}]: duplicate env var {env_name!r}"
+                )
+            seen_envs.add(env_name)
+            required_env_vars.append(env_name)
+
+    description: str | None = None
+    if "description" in data:
+        description = _require_str(data["description"], "adapter_plugin.description")
+
+    return AdapterPluginManifest(
+        schema_version=_require_schema_version(
+            data["schema_version"], "adapter_plugin.schema_version"
+        ),
+        adapter_id=AdapterId(raw_adapter_id),
+        harness_family=harness_family,
+        protocol_version=protocol_version,
+        auth_mode=auth_mode,
+        optional_separate=optional_separate,
+        capabilities=tuple(capabilities),
+        entry_point=entry_point,
+        default_adapter_cmd=default_adapter_cmd,
+        required_env_vars=tuple(required_env_vars),
+        description=description,
     )
 
 

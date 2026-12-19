@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from open_conductor.adapters import AdapterRegistry, create_default_registry
 from open_conductor.admission import filter_admitted_records
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
@@ -42,16 +43,33 @@ class CycleReport:
 def filter_policy_by_overlay(
     policy: RouterPolicy,
     overlay: OverlayConfig | None,
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
 ) -> tuple[RouterPolicy, tuple[SlotId, ...]]:
-    """Filter router slots to those bound by the active overlay, skipping unbound slots."""
+    """Filter router slots to enabled bindings in overlay and validate active adapters."""
     if overlay is None:
         return policy, ()
 
-    bound_ids = frozenset(overlay.slots.keys())
-    active_slots = tuple(slot for slot in policy.slots if slot.slot_id in bound_ids)
-    skipped_slots = tuple(slot.slot_id for slot in policy.slots if slot.slot_id not in bound_ids)
+    active_slot_list = []
+    skipped_slot_list: list[SlotId] = []
+    for slot in policy.slots:
+        binding = overlay.slots.get(slot.slot_id)
+        if binding is None or not binding.enabled:
+            skipped_slot_list.append(slot.slot_id)
+            continue
+        if registry is not None:
+            registry.resolve_for_binding(
+                slot.slot_id,
+                binding,
+                load_plugins=load_plugins,
+            )
+        active_slot_list.append(slot)
+
+    active_slots = tuple(active_slot_list)
+    skipped_slots = tuple(skipped_slot_list)
     if not active_slots:
-        raise ContractError("overlay binds no slots present in router_policy")
+        raise ContractError("overlay binds no enabled slots present in router_policy")
 
     active_id_set = frozenset(slot.slot_id for slot in active_slots)
     filtered_fallback = tuple(
@@ -80,6 +98,8 @@ def run_pipeline_cycle(
     repo_root: Path,
     *,
     overlay: OverlayConfig | None = None,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
     raw_factory_records: Sequence[Mapping[str, object]] = (),
     ingest_slot_id: SlotId | None = None,
     ingest_policy_id: PolicyId | None = None,
@@ -90,7 +110,17 @@ def run_pipeline_cycle(
 ) -> CycleReport:
     """Run one end-to-end self-improvement cycle without requiring local inference."""
     effective_now = now if now is not None else datetime.now(UTC)
-    active_policy, skipped_slots = filter_policy_by_overlay(policy, overlay)
+    effective_registry = (
+        registry
+        if registry is not None
+        else (create_default_registry() if overlay is not None else None)
+    )
+    active_policy, skipped_slots = filter_policy_by_overlay(
+        policy,
+        overlay,
+        registry=effective_registry,
+        load_plugins=load_plugins,
+    )
     active_slot_ids = tuple(slot.slot_id for slot in active_policy.slots)
 
     vault = TrajectoryVault(vault_path)
@@ -104,12 +134,30 @@ def run_pipeline_cycle(
             ingest_policy_id if ingest_policy_id is not None else active_policy.policy_id
         )
         target_task = ingest_task_key if ingest_task_key is not None else TaskKey("factory/sync")
-        converted = convert_factory_records(
-            raw_factory_records,
-            slot_id=target_slot,
-            policy_id=target_policy,
-            task_key=target_task,
-        )
+        if (
+            overlay is not None
+            and effective_registry is not None
+            and target_slot in overlay.slots
+            and overlay.slots[target_slot].enabled
+        ):
+            adapter = effective_registry.resolve_for_binding(
+                target_slot,
+                overlay.slots[target_slot],
+                load_plugins=load_plugins,
+            )
+            converted = adapter.normalize_records(
+                raw_factory_records,
+                slot_id=target_slot,
+                policy_id=target_policy,
+                task_key=target_task,
+            )
+        else:
+            converted = convert_factory_records(
+                raw_factory_records,
+                slot_id=target_slot,
+                policy_id=target_policy,
+                task_key=target_task,
+            )
         imported_records = len(converted.records)
         for rec in converted.records:
             if vault.append(rec) is AppendStatus.ADDED:
