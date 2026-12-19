@@ -12,8 +12,8 @@ from open_conductor.types import ContractError, Outcome, PolicyId, SlotId, TaskK
 FACTORY_DEFAULT_COOLING_SECONDS = 300
 FACTORY_MAX_SAFE_INT = 9007199254740991
 
-_FACTORY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_FACTORY_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _VALID_STEP_KINDS = frozenset({"plan", "tool", "edit", "verify", "review"})
 
 
@@ -64,6 +64,7 @@ class FactoryUsage:
     output_tokens: int
     cache_read: int = 0
     cache_write: int = 0
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,15 +143,24 @@ def _parse_factory_usage(raw: object, field: str) -> FactoryUsage:
     for required in ("input", "output"):
         if required not in usage:
             raise ContractError(f"{field}: missing required key {required!r}")
-    allowed = frozenset({"input", "output", "cache_read", "cache_write"})
+    allowed = frozenset({"input", "output", "cache_read", "cache_write", "cost_usd"})
     extra = sorted(frozenset(usage.keys()) - allowed)
     if extra:
         raise ContractError(f"{field}: unexpected usage keys: {', '.join(extra)}")
+    cost_usd: float | None = None
+    if "cost_usd" in usage:
+        raw_cost = usage["cost_usd"]
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, int | float):
+            raise ContractError(f"{field}.cost_usd: expected non-negative number")
+        if not math.isfinite(float(raw_cost)) or float(raw_cost) < 0.0:
+            raise ContractError(f"{field}.cost_usd: must be finite and >= 0")
+        cost_usd = float(raw_cost)
     return FactoryUsage(
         input_tokens=_require_safe_int(usage["input"], f"{field}.input"),
         output_tokens=_require_safe_int(usage["output"], f"{field}.output"),
         cache_read=_require_safe_int(usage.get("cache_read", 0), f"{field}.cache_read"),
         cache_write=_require_safe_int(usage.get("cache_write", 0), f"{field}.cache_write"),
+        cost_usd=cost_usd,
     )
 
 
@@ -181,6 +191,7 @@ def convert_factory_records(
     slot_id: SlotId,
     policy_id: PolicyId,
     task_key: TaskKey,
+    agent_slot_map: Mapping[str, SlotId] | None = None,
 ) -> FactoryConversionResult:
     """Convert factory event records into scrubbed Open-Conductor TrajectoryRecords."""
     seen_keys: set[FactoryReplayKey] = set()
@@ -194,9 +205,14 @@ def convert_factory_records(
     for idx, rec in enumerate(raw_records):
         field = f"records[{idx}]"
         raw_id = rec.get("id")
-        if not isinstance(raw_id, str):
-            raise ContractError(f"{field}.id: expected string")
-        rec_id = validate_factory_id(raw_id, field=f"{field}.id")
+        if isinstance(raw_id, bool):
+            raise ContractError(f"{field}.id: expected string or non-negative integer")
+        if isinstance(raw_id, int):
+            rec_id = str(_require_safe_int(raw_id, f"{field}.id", minimum=0))
+        elif isinstance(raw_id, str):
+            rec_id = validate_factory_id(raw_id, field=f"{field}.id")
+        else:
+            raise ContractError(f"{field}.id: expected string or non-negative integer")
 
         raw_source = rec.get("source")
         if not isinstance(raw_source, str):
@@ -220,20 +236,27 @@ def convert_factory_records(
             skipped_deltas += 1
             continue
 
+        raw_agent = rec.get("agent")
+        raw_pod_run = rec.get("pod_run")
+        raw_seq = rec.get("seq")
+        rec_agent: str | None = None
+        if raw_agent not in (None, ""):
+            if not isinstance(raw_agent, str):
+                raise ContractError(f"{field}.agent: expected string")
+            rec_agent = validate_factory_id(raw_agent, field=f"{field}.agent")
+
         if (
             source is FactoryRecordSource.ADAPTER
-            and "agent" in rec
-            and "pod_run" in rec
-            and "seq" in rec
+            and raw_agent not in (None, "")
+            and raw_pod_run not in (None, "")
+            and raw_seq is not None
         ):
-            raw_agent = rec["agent"]
-            raw_pod_run = rec["pod_run"]
-            if not isinstance(raw_agent, str) or not isinstance(raw_pod_run, str):
+            if not isinstance(raw_pod_run, str):
                 raise ContractError(f"{field}: agent and pod_run must be strings")
             replay_key = FactoryReplayKey(
-                agent_id=validate_factory_id(raw_agent, field=f"{field}.agent"),
+                agent_id=rec_agent if rec_agent is not None else "",
                 pod_run=validate_factory_id(raw_pod_run, field=f"{field}.pod_run"),
-                seq=_require_safe_int(rec["seq"], f"{field}.seq", minimum=0),
+                seq=_require_safe_int(raw_seq, f"{field}.seq", minimum=0),
             )
             if replay_key in seen_keys:
                 deduplicated_events += 1
@@ -243,7 +266,7 @@ def convert_factory_records(
         raw_turn = rec.get("turn")
         turn_id = (
             validate_factory_id(raw_turn, field=f"{field}.turn")
-            if isinstance(raw_turn, str)
+            if isinstance(raw_turn, str) and raw_turn
             else rec_id
         )
 
@@ -274,8 +297,13 @@ def convert_factory_records(
             if not math.isfinite(float(raw_cost)) or float(raw_cost) < 0.0:
                 raise ContractError(f"{field}.payload.cost_usd: must be finite and >= 0")
 
-        if rec_type == "turn_state" and payload.get("state") == "queued":
-            q_reason = payload.get("reason")
+        if rec_type == "turn_state":
+            raw_state = payload.get("state")
+            q_reason: object = None
+            if isinstance(raw_state, Mapping) and raw_state.get("type") == "queued":
+                q_reason = raw_state.get("reason")
+            elif raw_state == "queued":
+                q_reason = payload.get("reason")
             if isinstance(q_reason, str) and q_reason:
                 try:
                     fallback_triggers.append(FactoryFallbackTrigger(q_reason))
@@ -361,6 +389,11 @@ def convert_factory_records(
             policy_params: dict[str, object] = {"factory_source": source.value}
             if backoff_s is not None:
                 policy_params["retry_backoff_s"] = backoff_s
+            effective_slot = slot_id
+            if rec_agent is not None:
+                policy_params["factory_agent"] = rec_agent
+                if agent_slot_map is not None:
+                    effective_slot = agent_slot_map.get(rec_agent, slot_id)
 
             steps = pending_steps.pop(turn_id, [])
             raw_trajectory: dict[str, object] = {
@@ -369,7 +402,7 @@ def convert_factory_records(
                 "parent_attempt_id": parent_id,
                 "run_id": f"run-{turn_id}",
                 "task_key": str(task_key),
-                "slot_id": str(slot_id),
+                "slot_id": str(effective_slot),
                 "policy_id": str(policy_id),
                 "policy_params": policy_params,
                 "eval_score": 1.0 if mapped_outcome is Outcome.SUCCESS else 0.0,

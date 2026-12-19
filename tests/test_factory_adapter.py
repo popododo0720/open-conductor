@@ -378,3 +378,122 @@ class TestFactoryAdapter(unittest.TestCase):
         for cfg in bad_configs:
             with self.assertRaises(ContractError):
                 project_factoryd_harnesses(cfg)
+
+    def test_live_wire_int64_id_cost_usd_nested_turn_state_and_agent_slot_map(self) -> None:
+        with self.assertRaises(ContractError):
+            validate_factory_id("ag_1\n")
+
+        raw_records: list[dict[str, object]] = [
+            {
+                "id": 101,
+                "agent": "ag_codex",
+                "turn": "tu_101",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 1,
+                "at": "2026-12-19T11:00:00Z",
+                "type": "step_end",
+                "payload": {
+                    "kind": "edit",
+                    "ok": True,
+                    "latency_ms": 200,
+                    "usage": {"input": 50, "output": 15, "cost_usd": 0.004},
+                },
+            },
+            {
+                "id": 102,
+                "agent": "ag_codex",
+                "turn": "tu_101",
+                "source": "server",
+                "at": "2026-12-19T11:00:01Z",
+                "type": "turn_state",
+                "payload": {"state": {"type": "queued", "reason": "login_not_ready"}},
+            },
+            {
+                "id": 103,
+                "agent": "ag_codex",
+                "turn": "tu_101",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 2,
+                "at": "2026-12-19T11:00:02Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+            {
+                "id": 104,
+                "agent": "ag_pi",
+                "turn": "",
+                "source": "adapter",
+                "pod_run": "pr_02",
+                "seq": 1,
+                "at": "2026-12-19T11:00:03Z",
+                "type": "turn_end",
+                "payload": {"outcome": "failed", "error": "missing key"},
+            },
+            {
+                "id": 105,
+                "agent": "ag_unknown",
+                "turn": "tu_105",
+                "source": "adapter",
+                "pod_run": "",
+                "seq": None,
+                "at": "2026-12-19T11:00:04Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+        ]
+        result = convert_factory_records(
+            raw_records,
+            slot_id=SlotId("slot-fallback"),
+            policy_id=PolicyId("ucb1-multi-v1"),
+            task_key=TaskKey("factory/live"),
+            agent_slot_map={
+                "ag_codex": SlotId("slot-codex"),
+                "ag_pi": SlotId("slot-pi"),
+            },
+        )
+        self.assertEqual(len(result.records), 3)
+        first, second, third = result.records
+        self.assertEqual(first.slot_id, SlotId("slot-codex"))
+        self.assertEqual(first.policy_params["factory_agent"], "ag_codex")
+        self.assertEqual(first.steps[0].token_count, 65)
+        self.assertEqual(second.slot_id, SlotId("slot-pi"))
+        self.assertEqual(str(second.attempt_id), "104.a1")
+        self.assertEqual(third.slot_id, SlotId("slot-fallback"))
+        self.assertEqual(
+            result.fallback_triggers,
+            (FactoryFallbackTrigger.LOGIN_NOT_READY,),
+        )
+
+        bad_records: tuple[dict[str, object], ...] = (
+            {
+                "id": True,
+                "source": "server",
+                "at": "2026-12-19T11:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+            {
+                "id": -1,
+                "source": "server",
+                "at": "2026-12-19T11:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+            {
+                "id": 106,
+                "source": "adapter",
+                "at": "2026-12-19T11:00:00Z",
+                "type": "step_end",
+                "payload": {"usage": {"input": 1, "output": 1, "cost_usd": -0.1}},
+            },
+        )
+        for bad_record in bad_records:
+            with self.assertRaises(ContractError):
+                convert_factory_records(
+                    [bad_record],
+                    slot_id=SlotId("slot-fallback"),
+                    policy_id=PolicyId("ucb1-multi-v1"),
+                    task_key=TaskKey("factory/bad"),
+                )

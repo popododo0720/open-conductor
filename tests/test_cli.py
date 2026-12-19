@@ -706,3 +706,238 @@ class TestCli(unittest.TestCase):
             )
             self.assertEqual(cycle_proc.returncode, 0, msg=cycle_proc.stderr)
             self.assertEqual(json.loads(cycle_proc.stdout)["selected_slot"], "slot-dropin")
+
+    def test_factory_verify_sync_overlay_and_run_cycle_with_live_wire_shape(self) -> None:
+        multi_overlay = "overlays/example/multi-agent.overlay.example.json"
+        multi_policy = "overlays/example/multi-agent.policy.example.json"
+        harness_cfg = "overlays/example/harness.example.json"
+
+        state: dict[str, bool] = {"include_claude": False, "omit_pi": False}
+
+        class _FactoryWireHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/agents":
+                    agents: list[dict[str, object]] = [
+                        {
+                            "id": "ag_codex",
+                            "name": "plug-codex",
+                            "harness": "codex",
+                            "model": "default",
+                        },
+                        {
+                            "id": "ag_agy",
+                            "name": "plug-agy",
+                            "harness": "agy",
+                            "model": "default",
+                        },
+                        {
+                            "id": "ag_omo",
+                            "name": "plug-omo",
+                            "harness": "omo",
+                            "model": "opencode/big-pickle",
+                        },
+                    ]
+                    if not state["omit_pi"]:
+                        agents.append(
+                            {
+                                "id": "ag_pi",
+                                "name": "plug-pi",
+                                "harness": "pi",
+                                "model": "deepseek/deepseek-chat",
+                            }
+                        )
+                    if state["include_claude"]:
+                        agents.append(
+                            {
+                                "id": "ag_claude",
+                                "name": "plug-claude",
+                                "harness": "claude",
+                                "model": "default",
+                            }
+                        )
+                    body: dict[str, object] = {"agents": agents, "next": "", "end": True}
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_01",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "needs_human", "why": "missing_credential"},
+                            }
+                        ]
+                    }
+                elif parsed.path == "/api/v1/records":
+                    body = {
+                        "records": [
+                            {
+                                "id": 1,
+                                "agent": "ag_omo",
+                                "turn": "tu_1",
+                                "source": "adapter",
+                                "pod_run": "pr_1",
+                                "seq": 1,
+                                "at": "2026-12-19T11:00:00Z",
+                                "type": "step_end",
+                                "payload": {
+                                    "kind": "tool",
+                                    "ok": True,
+                                    "usage": {"input": 10, "output": 5, "cost_usd": 0.0},
+                                },
+                            },
+                            {
+                                "id": 2,
+                                "agent": "ag_omo",
+                                "turn": "tu_1",
+                                "source": "server",
+                                "at": "2026-12-19T11:00:01Z",
+                                "type": "turn_state",
+                                "payload": {
+                                    "state": {"type": "queued", "reason": "pod_starting"}
+                                },
+                            },
+                            {
+                                "id": 3,
+                                "agent": "ag_omo",
+                                "turn": "tu_1",
+                                "source": "adapter",
+                                "pod_run": "pr_1",
+                                "seq": 2,
+                                "at": "2026-12-19T11:00:02Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                            {
+                                "id": 4,
+                                "agent": "ag_pi",
+                                "turn": "tu_2",
+                                "source": "adapter",
+                                "pod_run": "pr_2",
+                                "seq": 1,
+                                "at": "2026-12-19T11:00:03Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                        ],
+                        "next": 5,
+                        "end": True,
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FactoryWireHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            verify_ok = _run_cli(
+                "factory-verify",
+                multi_overlay,
+                "--server-url",
+                server_url,
+                "--strict",
+            )
+            self.assertEqual(verify_ok.returncode, 0, msg=verify_ok.stderr)
+            verify_payload = json.loads(verify_ok.stdout)
+            self.assertTrue(verify_payload["ok"])
+            self.assertEqual(verify_payload["converted_trajectories"], 2)
+            self.assertEqual(verify_payload["fallback_triggers"], ["pod_starting"])
+
+            state["omit_pi"] = True
+            verify_missing_strict = _run_cli(
+                "factory-verify",
+                multi_overlay,
+                "--server-url",
+                server_url,
+                "--strict",
+            )
+            self.assertEqual(verify_missing_strict.returncode, 2)
+            self.assertEqual(
+                json.loads(verify_missing_strict.stdout)["missing_harnesses"], ["pi"]
+            )
+            state["omit_pi"] = False
+
+            state["include_claude"] = True
+            verify_claude = _run_cli(
+                "factory-verify",
+                multi_overlay,
+                "--server-url",
+                server_url,
+            )
+            self.assertEqual(verify_claude.returncode, 2)
+            self.assertEqual(
+                json.loads(verify_claude.stdout)["unexpected_disabled_harnesses"], ["claude"]
+            )
+            state["include_claude"] = False
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sync_vault = Path(tmpdir) / "sync.jsonl"
+                sync_proc = _run_cli(
+                    "factory-sync",
+                    "--server-url",
+                    server_url,
+                    "--overlay",
+                    multi_overlay,
+                    "--policy-id",
+                    "ucb1-multi-v1",
+                    "--task-key",
+                    "factory/wire",
+                    "--output",
+                    str(sync_vault),
+                )
+                self.assertEqual(sync_proc.returncode, 0, msg=sync_proc.stderr)
+                synced_lines = [
+                    json.loads(line)
+                    for line in sync_vault.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(
+                    {item["slot_id"] for item in synced_lines},
+                    {"slot-opencode", "slot-pi"},
+                )
+
+                cycle_vault = Path(tmpdir) / "cycle.jsonl"
+                repo_dir = Path(tmpdir) / "repo"
+                repo_dir.mkdir()
+                cycle_proc = _run_cli(
+                    "run-cycle",
+                    multi_policy,
+                    harness_cfg,
+                    str(cycle_vault),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    multi_overlay,
+                    "--server-url",
+                    server_url,
+                    "--now",
+                    "2026-12-19T11:05:00Z",
+                )
+                self.assertEqual(cycle_proc.returncode, 0, msg=cycle_proc.stderr)
+                cycle_payload = json.loads(cycle_proc.stdout)
+                self.assertEqual(cycle_payload["imported_records"], 2)
+                self.assertEqual(cycle_payload["skipped_unbound_slots"], ["slot-claude"])
+                cycle_lines = [
+                    json.loads(line)
+                    for line in cycle_vault.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(
+                    {item["slot_id"] for item in cycle_lines},
+                    {"slot-opencode", "slot-pi"},
+                )
+        finally:
+            server.shutdown()
+            server.server_close()

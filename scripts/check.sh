@@ -8,6 +8,8 @@ python3 -m compileall -q src tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/example/overlay.example.json
 PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/example/multi-agent.overlay.example.json
+PYTHONPATH=src python3 -m open_conductor validate-contract router-policy overlays/example/multi-agent.policy.example.json
+PYTHONPATH=src python3 -m open_conductor validate-contract harness-config overlays/example/harness.example.json
 
 python3 - <<'PY'
 import json
