@@ -218,7 +218,7 @@ class TestAdapters(unittest.TestCase):
     def test_load_entry_points_respects_optional_flag(self) -> None:
         fake_ep_active = importlib.metadata.EntryPoint(
             name="custom_next",
-            value="tests.test_adapters:_CustomSwapAdapter",
+            value=f"{_CustomSwapAdapter.__module__}:{_CustomSwapAdapter.__qualname__}",
             group="open_conductor.adapters",
         )
         fake_ep_opt = importlib.metadata.EntryPoint(
