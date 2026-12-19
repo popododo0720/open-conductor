@@ -89,7 +89,15 @@ _EVOLUTION_KEYS = frozenset(
 _OVERLAY_KEYS = frozenset({"schema_version", "overlay_id", "slots"})
 _OVERLAY_SLOT_REQUIRED_KEYS = frozenset({"endpoint_ref", "model_ref", "api_key_env", "adapter"})
 _OVERLAY_SLOT_OPTIONAL_KEYS = frozenset(
-    {"enabled", "harness_name", "plugin_ref", "factory_image", "factory_adapter", "options"}
+    {
+        "enabled",
+        "harness_name",
+        "plugin_ref",
+        "factory_image",
+        "factory_adapter",
+        "factory_keeper",
+        "options",
+    }
 )
 _ADAPTER_MANIFEST_REQUIRED_KEYS = frozenset(
     {
@@ -104,7 +112,13 @@ _ADAPTER_MANIFEST_REQUIRED_KEYS = frozenset(
     }
 )
 _ADAPTER_MANIFEST_OPTIONAL_KEYS = frozenset(
-    {"default_adapter_cmd", "required_env_vars", "description"}
+    {
+        "default_harness_name",
+        "default_adapter_cmd",
+        "default_keeper_cmd",
+        "required_env_vars",
+        "description",
+    }
 )
 
 
@@ -566,6 +580,12 @@ def parse_overlay_config(raw: Mapping[str, object]) -> OverlayConfig:
             if raw_cmd:
                 factory_adapter = _parse_adapter_command(raw_cmd, f"{field}.factory_adapter")
 
+        factory_keeper: tuple[str, ...] = ()
+        if "factory_keeper" in binding and binding["factory_keeper"] is not None:
+            factory_keeper = _parse_adapter_command(
+                binding["factory_keeper"], f"{field}.factory_keeper"
+            )
+
         options: Mapping[str, PolicyParamValue] = MappingProxyType({})
         if "options" in binding and binding["options"] is not None:
             options = _parse_policy_params(binding["options"], f"{field}.options")
@@ -580,6 +600,7 @@ def parse_overlay_config(raw: Mapping[str, object]) -> OverlayConfig:
             plugin_ref=plugin_ref,
             factory_image=factory_image,
             factory_adapter=factory_adapter,
+            factory_keeper=factory_keeper,
             options=options,
         )
 
@@ -648,10 +669,27 @@ def parse_adapter_plugin_manifest(raw: Mapping[str, object]) -> AdapterPluginMan
             "adapter_plugin.entry_point: expected 'module.path:attribute' entry point"
         )
 
+    default_harness_name: str | None = None
+    if "default_harness_name" in data:
+        raw_harness = _require_str(
+            data["default_harness_name"], "adapter_plugin.default_harness_name"
+        )
+        if _SLOT_ID_RE.fullmatch(raw_harness) is None:
+            raise ContractError(
+                f"adapter_plugin.default_harness_name: invalid identifier {raw_harness!r}"
+            )
+        default_harness_name = raw_harness
+
     default_adapter_cmd: tuple[str, ...] = ()
     if "default_adapter_cmd" in data:
         default_adapter_cmd = _parse_adapter_command(
             data["default_adapter_cmd"], "adapter_plugin.default_adapter_cmd"
+        )
+
+    default_keeper_cmd: tuple[str, ...] = ()
+    if "default_keeper_cmd" in data:
+        default_keeper_cmd = _parse_adapter_command(
+            data["default_keeper_cmd"], "adapter_plugin.default_keeper_cmd"
         )
 
     required_env_vars: list[str] = []
@@ -688,7 +726,9 @@ def parse_adapter_plugin_manifest(raw: Mapping[str, object]) -> AdapterPluginMan
         optional_separate=optional_separate,
         capabilities=tuple(capabilities),
         entry_point=entry_point,
+        default_harness_name=default_harness_name,
         default_adapter_cmd=default_adapter_cmd,
+        default_keeper_cmd=default_keeper_cmd,
         required_env_vars=tuple(required_env_vars),
         description=description,
     )

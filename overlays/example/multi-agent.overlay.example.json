@@ -9,9 +9,16 @@
       "api_key_env": null,
       "adapter": "codex-cli-v1",
       "harness_name": "codex",
-      "factory_image": "ghcr.io/example/factory-harness-codex:v1",
+      "factory_image": "ghcr.io/example/factory-harness-cli:v1",
       "factory_adapter": [
-        "/harness/codex/adapter"
+        "/opt/factory-harness/plugin",
+        "run",
+        "codex-cli-v1"
+      ],
+      "factory_keeper": [
+        "/opt/factory-harness/plugin",
+        "keeper",
+        "codex-cli-v1"
       ]
     },
     "slot-antigravity": {
@@ -21,9 +28,35 @@
       "api_key_env": null,
       "adapter": "antigravity-cli-v1",
       "harness_name": "agy",
-      "factory_image": "ghcr.io/example/factory-harness-omo:v1",
+      "factory_image": "ghcr.io/example/factory-harness-cli:v1",
       "factory_adapter": [
-        "/harness/omo/adapter-agy"
+        "/opt/factory-harness/plugin",
+        "run",
+        "antigravity-cli-v1"
+      ],
+      "factory_keeper": [
+        "/opt/factory-harness/plugin",
+        "keeper",
+        "antigravity-cli-v1"
+      ]
+    },
+    "slot-opencode": {
+      "enabled": true,
+      "endpoint_ref": "cli://opencode",
+      "model_ref": "${CONDUCTOR_OMO_MODEL}",
+      "api_key_env": null,
+      "adapter": "opencode-cli-v1",
+      "harness_name": "omo",
+      "factory_image": "ghcr.io/example/factory-harness-cli:v1",
+      "factory_adapter": [
+        "/opt/factory-harness/plugin",
+        "run",
+        "opencode-cli-v1"
+      ],
+      "factory_keeper": [
+        "/opt/factory-harness/plugin",
+        "keeper",
+        "opencode-cli-v1"
       ]
     },
     "slot-pi": {
@@ -35,7 +68,14 @@
       "harness_name": "pi",
       "factory_image": "ghcr.io/example/factory-harness-pi:v1",
       "factory_adapter": [
-        "/harness/pi/adapter"
+        "/opt/factory-harness/plugin",
+        "run",
+        "pi-sdk-v1"
+      ],
+      "factory_keeper": [
+        "/opt/factory-harness/plugin",
+        "keeper",
+        "pi-sdk-v1"
       ],
       "options": {
         "provider_prefix": "openai-compat"
@@ -51,7 +91,16 @@
       "plugin_ref": "open_conductor.adapters.optional_claude:create_adapter",
       "factory_image": "ghcr.io/example/factory-harness-claude:v1",
       "factory_adapter": [
-        "/harness/claude/adapter"
+        "/opt/factory-harness/plugin",
+        "run",
+        "claude-cli-v1",
+        "--include-optional"
+      ],
+      "factory_keeper": [
+        "/opt/factory-harness/plugin",
+        "keeper",
+        "claude-cli-v1",
+        "--include-optional"
       ]
     }
   }

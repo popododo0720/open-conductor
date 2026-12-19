@@ -168,6 +168,7 @@ class LocalSlotBinding:
     plugin_ref: str | None = None
     factory_image: str | None = None
     factory_adapter: tuple[str, ...] = ()
+    factory_keeper: tuple[str, ...] = ()
     options: Mapping[str, PolicyParamValue] = field(default_factory=_empty_options)
 
 
@@ -181,7 +182,9 @@ class AdapterPluginManifest:
     optional_separate: bool
     capabilities: tuple[AdapterCapability, ...]
     entry_point: str
+    default_harness_name: str | None = None
     default_adapter_cmd: tuple[str, ...] = ()
+    default_keeper_cmd: tuple[str, ...] = ()
     required_env_vars: tuple[str, ...] = ()
     description: str | None = None
 

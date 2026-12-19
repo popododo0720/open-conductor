@@ -413,10 +413,27 @@ def build_factory_agent_patch(
     return patch.to_dict()
 
 
+def _validate_factory_command(raw: object, field: str) -> list[str]:
+    if (
+        not isinstance(raw, Sequence)
+        or isinstance(raw, str | bytes | bytearray)
+        or not raw
+    ):
+        raise ContractError(f"{field}: expected non-empty string list")
+    args: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or "\x00" in item:
+            raise ContractError(f"{field}[{idx}]: expected string without NUL")
+        if idx == 0 and not item.strip():
+            raise ContractError(f"{field}[0]: executable must be non-empty")
+        args.append(item)
+    return args
+
+
 def project_factoryd_harnesses(
     harnesses: Mapping[str, Mapping[str, object]],
 ) -> dict[str, dict[str, object]]:
-    """Project Open-Conductor harness configs to strict factoryd {image, adapter} entries."""
+    """Project Open-Conductor harness configs to strict factoryd {image, adapter, keeper?}."""
     projected: dict[str, dict[str, object]] = {}
     for name, cfg in harnesses.items():
         if not name.strip() or "\x00" in name:
@@ -424,25 +441,14 @@ def project_factoryd_harnesses(
         raw_image = cfg.get("image")
         if not isinstance(raw_image, str) or not raw_image.strip() or "\x00" in raw_image:
             raise ContractError(f"harnesses.{name}.image: expected non-empty string without NUL")
-        raw_adapter = cfg.get("adapter")
-        if (
-            not isinstance(raw_adapter, Sequence)
-            or isinstance(raw_adapter, str | bytes | bytearray)
-            or not raw_adapter
-        ):
-            raise ContractError(f"harnesses.{name}.adapter: expected non-empty string list")
-        adapter_args: list[str] = []
-        for idx, item in enumerate(raw_adapter):
-            if not isinstance(item, str) or "\x00" in item:
-                raise ContractError(
-                    f"harnesses.{name}.adapter[{idx}]: expected string without NUL"
-                )
-            if idx == 0 and not item.strip():
-                raise ContractError(f"harnesses.{name}.adapter[0]: executable must be non-empty")
-            adapter_args.append(item)
-        validate_public_hygiene(
-            {"image": raw_image, "adapter": adapter_args},
-            field=f"harnesses.{name}",
+        adapter_args = _validate_factory_command(
+            cfg.get("adapter"), f"harnesses.{name}.adapter"
         )
-        projected[name] = {"image": raw_image, "adapter": adapter_args}
+        entry: dict[str, object] = {"image": raw_image, "adapter": adapter_args}
+        if "keeper" in cfg and cfg["keeper"] is not None:
+            entry["keeper"] = _validate_factory_command(
+                cfg["keeper"], f"harnesses.{name}.keeper"
+            )
+        validate_public_hygiene(entry, field=f"harnesses.{name}")
+        projected[name] = entry
     return projected

@@ -22,7 +22,19 @@ class ClaudeCliAdapter(BaseHarnessAdapter):
                     AdapterCapability.TOOL_CALLS,
                     AdapterCapability.REASONING,
                 ),
-                default_adapter_cmd=("/harness/claude/adapter",),
+                default_harness_name="claude",
+                default_adapter_cmd=(
+                    "/opt/factory-harness/plugin",
+                    "run",
+                    "claude-cli-v1",
+                    "--include-optional",
+                ),
+                default_keeper_cmd=(
+                    "/opt/factory-harness/plugin",
+                    "keeper",
+                    "claude-cli-v1",
+                    "--include-optional",
+                ),
                 description="Optional separate Protocol 1 adapter for Claude Code CLI.",
             )
         )

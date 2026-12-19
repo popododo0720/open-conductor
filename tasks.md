@@ -13,3 +13,4 @@ One task = one PR. Squash-merge to `main` after local checks and CI pass.
 - [x] **T09**: Factory integration adapter & shared contract conformance checks (`popododo0720/factory` alignment).
 - [x] **T10**: Live Factory HTTP/SSE bridge (`factory-sync`), overlay-gated end-to-end cycle (`run-cycle`), and zero-local-inference fallback.
 - [x] **T11**: Pluggable Agent Adapter Architecture & Registry (`open_conductor.adapters`), `adapter_plugin.schema.json`, isolated optional `claude` plugin, dynamic plugin discovery/hot-swap, and `adapters` CLI commands.
+- [x] **T12**: Align pluggable adapter defaults (`default_harness_name`, `/opt/factory-harness/plugin` `run`/`keeper`, `--include-optional` for Claude) and `factoryd` `{image, adapter, keeper?}` export with Factory PR #209.

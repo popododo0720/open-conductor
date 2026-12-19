@@ -352,8 +352,33 @@ class TestContracts(unittest.TestCase):
         overlay = parse_overlay_config(parse_json_file(multi_path))
         self.assertTrue(overlay.slots[SlotId("slot-codex")].enabled)
         self.assertTrue(overlay.slots[SlotId("slot-antigravity")].enabled)
+        self.assertTrue(overlay.slots[SlotId("slot-opencode")].enabled)
         self.assertTrue(overlay.slots[SlotId("slot-pi")].enabled)
         self.assertFalse(overlay.slots[SlotId("slot-claude")].enabled)
+        self.assertEqual(
+            overlay.slots[SlotId("slot-codex")].factory_keeper,
+            ("/opt/factory-harness/plugin", "keeper", "codex-cli-v1"),
+        )
+        self.assertEqual(
+            overlay.slots[SlotId("slot-claude")].factory_keeper,
+            ("/opt/factory-harness/plugin", "keeper", "claude-cli-v1", "--include-optional"),
+        )
+
+        bad_keeper_overlay: dict[str, object] = {
+            "schema_version": "1.0",
+            "overlay_id": "bad-keeper",
+            "slots": {
+                "slot-codex": {
+                    "endpoint_ref": "cli://codex",
+                    "model_ref": "${CONDUCTOR_CODEX_MODEL}",
+                    "api_key_env": None,
+                    "adapter": "codex-cli-v1",
+                    "factory_keeper": [],
+                }
+            },
+        }
+        with self.assertRaises(ContractError):
+            parse_overlay_config(bad_keeper_overlay)
 
         valid_manifest: dict[str, object] = {
             "schema_version": "1.0",
@@ -364,12 +389,24 @@ class TestContracts(unittest.TestCase):
             "optional_separate": False,
             "capabilities": ["streaming", "tool_calls"],
             "entry_point": "my_pkg.adapter:create_adapter",
-            "default_adapter_cmd": ["/harness/custom/adapter"],
+            "default_harness_name": "custom",
+            "default_adapter_cmd": ["/opt/factory-harness/plugin", "run", "custom-cli-v1"],
+            "default_keeper_cmd": ["/opt/factory-harness/plugin", "keeper", "custom-cli-v1"],
             "required_env_vars": ["CUSTOM_MODEL_REF"],
             "description": "Custom adapter manifest.",
         }
         parsed = parse_adapter_plugin_manifest(valid_manifest)
         self.assertEqual(str(parsed.adapter_id), "custom-cli-v1")
+        self.assertEqual(parsed.default_harness_name, "custom")
+        self.assertEqual(
+            parsed.default_keeper_cmd,
+            ("/opt/factory-harness/plugin", "keeper", "custom-cli-v1"),
+        )
+
+        bad_harness = dict(valid_manifest)
+        bad_harness["default_harness_name"] = "BAD NAME"
+        with self.assertRaises(ContractError):
+            parse_adapter_plugin_manifest(bad_harness)
 
         bad_entry = dict(valid_manifest)
         bad_entry["entry_point"] = "not-a-valid-ref"

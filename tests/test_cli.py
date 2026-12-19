@@ -541,9 +541,11 @@ class TestCli(unittest.TestCase):
         export_proc = _run_cli("adapters", "export-factory", multi_overlay)
         self.assertEqual(export_proc.returncode, 0, msg=export_proc.stderr)
         exported = json.loads(export_proc.stdout)["harnesses"]
-        self.assertEqual(set(exported.keys()), {"codex", "agy", "pi"})
+        self.assertEqual(set(exported.keys()), {"codex", "agy", "omo", "pi"})
         for entry in exported.values():
-            self.assertEqual(set(entry.keys()), {"image", "adapter"})
+            self.assertEqual(set(entry.keys()), {"image", "adapter", "keeper"})
+            self.assertEqual(entry["adapter"][0], "/opt/factory-harness/plugin")
+            self.assertEqual(entry["keeper"][0], "/opt/factory-harness/plugin")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             plugin_dir = Path(tmpdir) / "plugins"

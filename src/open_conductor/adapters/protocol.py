@@ -34,7 +34,9 @@ class AdapterDescriptor:
     auth_mode: AdapterAuthMode
     optional_separate: bool
     capabilities: tuple[AdapterCapability, ...]
+    default_harness_name: str | None = None
     default_adapter_cmd: tuple[str, ...] = ()
+    default_keeper_cmd: tuple[str, ...] = ()
     required_env_vars: tuple[str, ...] = ()
     description: str = ""
 
@@ -46,7 +48,9 @@ class AdapterDescriptor:
             "auth_mode": self.auth_mode.value,
             "optional_separate": self.optional_separate,
             "capabilities": [cap.value for cap in self.capabilities],
+            "default_harness_name": self.default_harness_name or self.harness_family,
             "default_adapter_cmd": list(self.default_adapter_cmd),
+            "default_keeper_cmd": list(self.default_keeper_cmd),
             "required_env_vars": list(self.required_env_vars),
             "description": self.description,
         }
@@ -63,6 +67,7 @@ class ResolvedSlotRuntime:
     credentials_present: bool
     factory_image: str | None
     factory_adapter: tuple[str, ...]
+    factory_keeper: tuple[str, ...] = ()
 
     def to_factoryd_entry(self) -> dict[str, object]:
         if self.factory_image is None or not self.factory_image.strip():
@@ -73,14 +78,13 @@ class ResolvedSlotRuntime:
             raise ContractError(
                 f"slot {self.slot_id!r}: factory_adapter is required to export factoryd config"
             )
-        projected = project_factoryd_harnesses(
-            {
-                self.harness_name: {
-                    "image": self.factory_image,
-                    "adapter": list(self.factory_adapter),
-                }
-            }
-        )
+        raw_entry: dict[str, object] = {
+            "image": self.factory_image,
+            "adapter": list(self.factory_adapter),
+        }
+        if self.factory_keeper:
+            raw_entry["keeper"] = list(self.factory_keeper)
+        projected = project_factoryd_harnesses({self.harness_name: raw_entry})
         return projected[self.harness_name]
 
 
@@ -183,6 +187,16 @@ class BaseHarnessAdapter:
                 raise ContractError(
                     f"slot {slot_id!r}: factory_adapter[0] must be non-empty"
                 )
+        if binding.factory_keeper:
+            for idx, arg in enumerate(binding.factory_keeper):
+                if "\x00" in arg:
+                    raise ContractError(
+                        f"slot {slot_id!r}: factory_keeper[{idx}] contains NUL byte"
+                    )
+            if not binding.factory_keeper[0].strip():
+                raise ContractError(
+                    f"slot {slot_id!r}: factory_keeper[0] must be non-empty"
+                )
 
     def check_binding(
         self,
@@ -232,8 +246,13 @@ class BaseHarnessAdapter:
         self.validate_binding(slot_id, binding)
         required_envs = _collect_env_refs(binding, self._descriptor)
         credentials_present = all(bool(env.get(name, "").strip()) for name in required_envs)
-        harness_name = binding.harness_name or self._descriptor.harness_family
+        harness_name = (
+            binding.harness_name
+            or self._descriptor.default_harness_name
+            or self._descriptor.harness_family
+        )
         factory_adapter = binding.factory_adapter or self._descriptor.default_adapter_cmd
+        factory_keeper = binding.factory_keeper or self._descriptor.default_keeper_cmd
         return ResolvedSlotRuntime(
             slot_id=slot_id,
             adapter_id=self._descriptor.adapter_id,
@@ -244,6 +263,7 @@ class BaseHarnessAdapter:
             credentials_present=credentials_present,
             factory_image=binding.factory_image,
             factory_adapter=factory_adapter,
+            factory_keeper=factory_keeper,
         )
 
     def normalize_records(

@@ -326,11 +326,54 @@ class TestFactoryAdapter(unittest.TestCase):
             },
         )
 
+        with_keeper = project_factoryd_harnesses(
+            {
+                "default-worker": {
+                    "image": "ghcr.io/example/worker:v1",
+                    "adapter": ["/opt/factory-harness/plugin", "run", "codex-cli-v1"],
+                    "keeper": ["/opt/factory-harness/plugin", "keeper", "codex-cli-v1"],
+                    "pricing_tier": "standard",
+                }
+            }
+        )
+        self.assertEqual(
+            with_keeper,
+            {
+                "default-worker": {
+                    "image": "ghcr.io/example/worker:v1",
+                    "adapter": ["/opt/factory-harness/plugin", "run", "codex-cli-v1"],
+                    "keeper": ["/opt/factory-harness/plugin", "keeper", "codex-cli-v1"],
+                }
+            },
+        )
+
         bad_configs: list[dict[str, dict[str, object]]] = [
             {"h": {"image": "ghcr.io/example/worker:v1", "adapter": []}},
             {"h": {"image": "ghcr.io/example/worker:v1", "adapter": ["", "arg"]}},
             {"h": {"image": "ghcr.io/example/worker:v1", "adapter": ["ok\x00bad"]}},
             {"h": {"image": "https://127.0.0.1/worker:v1", "adapter": ["runner"]}},
+            {"h": {"image": "ghcr.io/example/worker:v1", "adapter": ["runner"], "keeper": []}},
+            {
+                "h": {
+                    "image": "ghcr.io/example/worker:v1",
+                    "adapter": ["runner"],
+                    "keeper": ["", "arg"],
+                }
+            },
+            {
+                "h": {
+                    "image": "ghcr.io/example/worker:v1",
+                    "adapter": ["runner"],
+                    "keeper": ["ok\x00bad"],
+                }
+            },
+            {
+                "h": {
+                    "image": "ghcr.io/example/worker:v1",
+                    "adapter": ["runner"],
+                    "keeper": ["keeper", "https://192.168.1.20/auth"],
+                }
+            },
         ]
         for cfg in bad_configs:
             with self.assertRaises(ContractError):

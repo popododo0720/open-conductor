@@ -12,6 +12,8 @@ from open_conductor.types import (
     SlotId,
 )
 
+_FACTORY_PLUGIN_BIN = "/opt/factory-harness/plugin"
+
 _CLI_CORE_CAPABILITIES = (
     AdapterCapability.STREAMING,
     AdapterCapability.SESSION_RESUME,
@@ -31,7 +33,9 @@ class CodexCliAdapter(BaseHarnessAdapter):
                 auth_mode=AdapterAuthMode.OAUTH_SUBSCRIPTION,
                 optional_separate=False,
                 capabilities=_CLI_CORE_CAPABILITIES,
-                default_adapter_cmd=("/harness/codex/adapter",),
+                default_harness_name="codex",
+                default_adapter_cmd=(_FACTORY_PLUGIN_BIN, "run", "codex-cli-v1"),
+                default_keeper_cmd=(_FACTORY_PLUGIN_BIN, "keeper", "codex-cli-v1"),
                 description="Protocol 1 adapter for Codex CLI subscription sessions.",
             )
         )
@@ -47,7 +51,9 @@ class AntigravityCliAdapter(BaseHarnessAdapter):
                 auth_mode=AdapterAuthMode.OAUTH_SUBSCRIPTION,
                 optional_separate=False,
                 capabilities=_CLI_CORE_CAPABILITIES,
-                default_adapter_cmd=("/harness/omo/adapter-agy",),
+                default_harness_name="agy",
+                default_adapter_cmd=(_FACTORY_PLUGIN_BIN, "run", "antigravity-cli-v1"),
+                default_keeper_cmd=(_FACTORY_PLUGIN_BIN, "keeper", "antigravity-cli-v1"),
                 description="Protocol 1 adapter for Antigravity CLI subscription sessions.",
             )
         )
@@ -63,7 +69,9 @@ class OpenCodeCliAdapter(BaseHarnessAdapter):
                 auth_mode=AdapterAuthMode.API_KEY,
                 optional_separate=False,
                 capabilities=_CLI_CORE_CAPABILITIES,
-                default_adapter_cmd=("/harness/omo/adapter",),
+                default_harness_name="omo",
+                default_adapter_cmd=(_FACTORY_PLUGIN_BIN, "run", "opencode-cli-v1"),
+                default_keeper_cmd=(_FACTORY_PLUGIN_BIN, "keeper", "opencode-cli-v1"),
                 description="Protocol 1 adapter for OpenCode CLI sessions.",
             )
         )
@@ -83,7 +91,9 @@ class PiSdkAdapter(BaseHarnessAdapter):
                     AdapterCapability.BLOB_ATTACHMENTS,
                     AdapterCapability.OPENAI_COMPAT,
                 ),
-                default_adapter_cmd=("/harness/pi/adapter",),
+                default_harness_name="pi",
+                default_adapter_cmd=(_FACTORY_PLUGIN_BIN, "run", "pi-sdk-v1"),
+                default_keeper_cmd=(_FACTORY_PLUGIN_BIN, "keeper", "pi-sdk-v1"),
                 description="Protocol 1 SDK adapter for Pi with OpenAI-compatible backends.",
             )
         )
