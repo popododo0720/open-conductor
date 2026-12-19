@@ -28,6 +28,7 @@ from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_m
 from open_conductor.factory_adapter import FactoryConversionResult, convert_factory_records
 from open_conductor.factory_client import (
     FACTORY_MAX_RECORD_PAGE_BYTES,
+    FactoryAgentSummary,
     FactoryApiClient,
     FactoryClientConfig,
 )
@@ -519,12 +520,11 @@ def _handle_factory_sync(
             ]
             if not enabled_slots:
                 raise ContractError("overlay defines no enabled slots")
+            agents: tuple[FactoryAgentSummary, ...] = ()
             try:
                 agents = client.list_agents()
             except ContractError as exc:
-                if "HTTP 404" in str(exc):
-                    agents = ()
-                else:
+                if "HTTP 404" not in str(exc):
                     raise
             agent_slot_map = map_agents_to_slots(
                 agents,
@@ -623,9 +623,7 @@ def _handle_factory_verify(
         "fallback_triggers": list(report.fallback_triggers),
     }
     print(json.dumps(payload))
-    if report.unexpected_disabled_harnesses:
-        return 2
-    if strict and not report.ok:
+    if report.unexpected_disabled_harnesses or (strict and not report.ok):
         return 2
     return 0
 
@@ -678,12 +676,11 @@ def _handle_run_cycle(
                 )
             )
             if overlay is not None:
+                agents: tuple[FactoryAgentSummary, ...] = ()
                 try:
                     agents = client.list_agents()
                 except ContractError as exc:
-                    if "HTTP 404" in str(exc):
-                        agents = ()
-                    else:
+                    if "HTTP 404" not in str(exc):
                         raise
                 agent_slot_map = map_agents_to_slots(
                     agents,

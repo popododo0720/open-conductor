@@ -292,7 +292,8 @@ class TestFactoryClient(unittest.TestCase):
                 params = parse_qs(parsed.query)
                 if parsed.path == "/api/v1/records":
                     captured_queries.append(params)
-                    after = params.get("after", [None])[0]
+                    after_vals = params.get("after")
+                    after = after_vals[0] if after_vals else None
                     if after is None:
                         body: dict[str, object] = {
                             "records": [],
@@ -316,7 +317,8 @@ class TestFactoryClient(unittest.TestCase):
                             "end": True,
                         }
                 elif parsed.path == "/api/v1/agents":
-                    after = params.get("after", [None])[0]
+                    after_vals = params.get("after")
+                    after = after_vals[0] if after_vals else None
                     if after is None:
                         body = {
                             "agents": [

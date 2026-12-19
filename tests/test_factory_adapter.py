@@ -466,7 +466,7 @@ class TestFactoryAdapter(unittest.TestCase):
             (FactoryFallbackTrigger.LOGIN_NOT_READY,),
         )
 
-        for bad_record in (
+        bad_records: tuple[dict[str, object], ...] = (
             {
                 "id": True,
                 "source": "server",
@@ -488,7 +488,8 @@ class TestFactoryAdapter(unittest.TestCase):
                 "type": "step_end",
                 "payload": {"usage": {"input": 1, "output": 1, "cost_usd": -0.1}},
             },
-        ):
+        )
+        for bad_record in bad_records:
             with self.assertRaises(ContractError):
                 convert_factory_records(
                     [bad_record],

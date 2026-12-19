@@ -158,11 +158,13 @@ def verify_factory_live(
     registry: AdapterRegistry | None = None,
     load_plugins: bool = False,
     record_limit: int = 50,
-    policy_id: PolicyId = PolicyId("live-verify"),
-    task_key: TaskKey = TaskKey("factory/verify"),
+    policy_id: PolicyId | None = None,
+    task_key: TaskKey | None = None,
 ) -> FactoryLiveReport:
     """Verify live Factory agents, logins, and records against an overlay configuration."""
     effective_registry = registry if registry is not None else create_default_registry()
+    effective_policy_id = policy_id if policy_id is not None else PolicyId("live-verify")
+    effective_task_key = task_key if task_key is not None else TaskKey("factory/verify")
     expected_set: set[str] = set()
     disabled_set: set[str] = set()
     fallback_slot: SlotId | None = None
@@ -179,12 +181,11 @@ def verify_factory_live(
             expected_set.add(runtime.harness_name)
             if fallback_slot is None:
                 fallback_slot = slot_id
-        else:
-            if binding.harness_name:
-                disabled_set.add(binding.harness_name)
-            elif effective_registry.has(binding.adapter):
-                desc = effective_registry.get(binding.adapter).descriptor
-                disabled_set.add(desc.default_harness_name or desc.harness_family)
+        elif binding.harness_name:
+            disabled_set.add(binding.harness_name)
+        elif effective_registry.has(binding.adapter):
+            desc = effective_registry.get(binding.adapter).descriptor
+            disabled_set.add(desc.default_harness_name or desc.harness_family)
 
     if fallback_slot is None:
         raise ContractError("overlay defines no enabled slots for factory verification")
@@ -208,8 +209,8 @@ def verify_factory_live(
     converted = convert_factory_records(
         records_page.records,
         slot_id=fallback_slot,
-        policy_id=policy_id,
-        task_key=task_key,
+        policy_id=effective_policy_id,
+        task_key=effective_task_key,
         agent_slot_map=agent_slot_map,
     )
 
