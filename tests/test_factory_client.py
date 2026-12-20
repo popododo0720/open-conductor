@@ -448,7 +448,8 @@ class TestFactoryClient(unittest.TestCase):
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
                 params = parse_qs(parsed.query)
-                after = params.get("after", [None])[0]
+                after_vals = params.get("after")
+                after = after_vals[0] if after_vals else None
                 seen_after.append(after)
                 if after is None:
                     body: dict[str, object] = {

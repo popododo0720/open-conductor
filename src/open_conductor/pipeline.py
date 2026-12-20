@@ -24,6 +24,7 @@ from open_conductor.types import (
     PolicyId,
     RouterPolicy,
     SlotId,
+    SlotSpec,
     TaskKey,
 )
 from open_conductor.vault import AppendStatus, TrajectoryVault
@@ -133,7 +134,7 @@ def filter_ready_slots(
     for login in logins:
         states_by_harness.setdefault(login.harness, set()).add(login.state_type)
 
-    ready_slots = []
+    ready_slots: list[SlotSpec] = []
     unready_slots: list[SlotId] = []
     for slot in policy.slots:
         binding = overlay.slots.get(slot.slot_id)

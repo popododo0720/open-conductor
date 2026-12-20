@@ -991,7 +991,8 @@ class TestCli(unittest.TestCase):
                         ]
                     }
                 elif parsed.path == "/api/v1/records":
-                    after = parse_qs(parsed.query).get("after", [None])[0]
+                    after_vals = parse_qs(parsed.query).get("after")
+                    after = after_vals[0] if after_vals else None
                     seen_after.append(after)
                     if after is None:
                         body = {
@@ -1199,7 +1200,7 @@ class TestCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             vault_path = tmp / "vault.jsonl"
-            root = {
+            root: dict[str, object] = {
                 "schema_version": "1.0",
                 "attempt_id": "att-r",
                 "parent_attempt_id": None,

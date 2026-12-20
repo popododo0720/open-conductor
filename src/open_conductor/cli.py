@@ -10,6 +10,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 
 from open_conductor import __version__
 from open_conductor.adapters import create_default_registry
@@ -1143,7 +1144,7 @@ def _handle_serve(
 
     stop_event = threading.Event()
 
-    def _on_signal(signum: int, frame: object) -> None:
+    def _on_signal(signum: int, frame: FrameType | None) -> None:
         del signum, frame
         stop_event.set()
 
