@@ -7,37 +7,90 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  REGISTRY: ghcr.io/popododo0720
+  IMAGE_NAME: open-conductor
+  SOURCE_DATE_EPOCH: "0"
 
 jobs:
-  image:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Build container image
+      - name: Set up BuildKit builder
         run: |
-          docker build -t open-conductor:ci .
+          docker buildx create --name conductor --driver docker-container --use
+          docker buildx inspect --bootstrap | grep -E 'Driver|BuildKit'
+
+      - name: Build OCI archive
+        id: build
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --output "type=oci,dest=$RUNNER_TEMP/out/$IMAGE_NAME.oci.tar,rewrite-timestamp=true" .
+          d=$(tar -xOf "$RUNNER_TEMP/out/$IMAGE_NAME.oci.tar" index.json | jq -r '.manifests[0].digest')
+          echo "digest=$d" >>"$GITHUB_OUTPUT"
+          docker load -i "$RUNNER_TEMP/out/$IMAGE_NAME.oci.tar" | tee "$RUNNER_TEMP/load"
+          img=$(sed -n 's/^Loaded image ID: //p; s/^Loaded image: //p' "$RUNNER_TEMP/load" | head -1)
+          docker tag "$img" "$IMAGE_NAME:test"
 
       - name: Smoke test container image
         run: |
-          docker run --rm open-conductor:ci --version
-          docker run --rm open-conductor:ci validate-contract overlay /app/overlays/example/multi-agent.overlay.example.json
+          user=$(docker image inspect -f '{{.Config.User}}' "$IMAGE_NAME:test")
+          if [ "$user" != "10001:10001" ]; then
+            echo "::error::unexpected container user: $user"
+            exit 1
+          fi
+          docker run --rm --network none "$IMAGE_NAME:test" --version
+          docker run --rm --network none "$IMAGE_NAME:test" validate-contract overlay /app/overlays/example/multi-agent.overlay.example.json
 
-      - name: Log in to GHCR
+      - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: open-conductor-oci
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
 
-      - name: Push image to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  push:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'popododo0720/open-conductor'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: open-conductor-oci
+          path: ${{ runner.temp }}/in
+
+      - name: Push OCI archive to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WANT_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
-          docker tag open-conductor:ci "ghcr.io/${{ github.repository }}:${{ github.sha }}"
-          docker tag open-conductor:ci "ghcr.io/${{ github.repository }}:latest"
-          docker push "ghcr.io/${{ github.repository }}:${{ github.sha }}"
-          docker push "ghcr.io/${{ github.repository }}:latest"
+          command -v skopeo >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          if ! out=$(printf '%s' "$TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin 2>&1); then
+            echo "$out"
+            echo "::error::skopeo login failed: $(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
+            exit 1
+          fi
+          for tag in "$GITHUB_SHA" latest; do
+            if ! out=$(skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/in/$IMAGE_NAME.oci.tar" "docker://$REGISTRY/$IMAGE_NAME:$tag" 2>&1); then
+              echo "$out"
+              echo "::error::skopeo copy ($tag) failed: $(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
+              exit 1
+            fi
+          done
+          got="sha256:$(skopeo inspect --raw "docker://$REGISTRY/$IMAGE_NAME:$GITHUB_SHA" | sha256sum | cut -d' ' -f1)"
+          echo "pushed $REGISTRY/$IMAGE_NAME:$GITHUB_SHA $got"
+          if [ "$got" != "$WANT_DIGEST" ]; then
+            echo "::error::digest mismatch got=$got want=$WANT_DIGEST"
+            exit 1
+          fi
