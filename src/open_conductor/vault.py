@@ -231,6 +231,65 @@ class TrajectoryVault:
         )
         return AppendStatus.ADDED
 
+    def promote(
+        self,
+        attempt_id: AttemptId,
+        *,
+        sealed_eval_passed: bool | None = None,
+        pr_merged: bool | None = None,
+        incident_free_24h: bool | None = None,
+    ) -> TrajectoryRecord:
+        """Monotonically promote 3x admission flags on an existing scrubbed record."""
+        existing = self.load_all()
+        target_idx: int | None = None
+        for idx, rec in enumerate(existing):
+            if rec.attempt_id == attempt_id:
+                target_idx = idx
+                break
+        if target_idx is None:
+            raise ContractError(f"unknown attempt_id {attempt_id!r}")
+
+        current = existing[target_idx]
+        if sealed_eval_passed is False and current.sealed_eval_passed:
+            raise ContractError(f"{attempt_id!r}: cannot downgrade sealed_eval_passed")
+        if pr_merged is False and current.pr_merged:
+            raise ContractError(f"{attempt_id!r}: cannot downgrade pr_merged")
+        if incident_free_24h is False and current.incident_free_24h:
+            raise ContractError(f"{attempt_id!r}: cannot downgrade incident_free_24h")
+
+        next_sealed = (
+            current.sealed_eval_passed if sealed_eval_passed is None else sealed_eval_passed
+        )
+        next_merged = current.pr_merged if pr_merged is None else pr_merged
+        next_incident_free = (
+            current.incident_free_24h if incident_free_24h is None else incident_free_24h
+        )
+        updated_dict = trajectory_to_dict(current)
+        updated_dict["sealed_eval_passed"] = next_sealed
+        updated_dict["pr_merged"] = next_merged
+        updated_dict["incident_free_24h"] = next_incident_free
+        updated = parse_trajectory_record(updated_dict)
+
+        updated_records = list(existing)
+        updated_records[target_idx] = updated
+        lines = [json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in updated_records]
+        content = "\n".join(lines) + "\n"
+
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self._path.name}.tmp.", dir=self._path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return updated
+
     def lineage(self, attempt_id: AttemptId) -> tuple[TrajectoryRecord, ...]:
         """Return Dream-RSI lineage ordered from root ancestor to target attempt."""
         by_id = {rec.attempt_id: rec for rec in self.load_all()}
