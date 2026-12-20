@@ -29,6 +29,15 @@ class FactoryRecordsPage:
     records: tuple[Mapping[str, object], ...]
     next_cursor: str | None
     end: bool = True
+    resume_cursor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FactorySyncBatch:
+    records: tuple[dict[str, object], ...]
+    next_after: str | None
+    pages_fetched: int
+    reached_end: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +142,19 @@ def _decode_json_body(body: bytes, *, max_bytes: int, label: str) -> object:
         raise ContractError(f"{label} is invalid JSON: {exc.msg}") from exc
 
 
+def _last_record_id(records: Sequence[Mapping[str, object]]) -> str | None:
+    if not records:
+        return None
+    raw_id = records[-1].get("id")
+    if isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, int) and raw_id >= 0:
+        return str(raw_id)
+    if isinstance(raw_id, str) and raw_id:
+        return raw_id
+    return None
+
+
 def parse_factory_records_response(
     body: bytes,
     *,
@@ -145,7 +167,12 @@ def parse_factory_records_response(
         records = tuple(
             _to_str_dict(item, f"factory.records[{idx}]") for idx, item in enumerate(loaded)
         )
-        return FactoryRecordsPage(records=records, next_cursor=None, end=True)
+        return FactoryRecordsPage(
+            records=records,
+            next_cursor=None,
+            end=True,
+            resume_cursor=_last_record_id(records),
+        )
 
     root = _to_str_dict(loaded, "factory.records_response")
     raw_records = root.get("records")
@@ -177,7 +204,13 @@ def parse_factory_records_response(
         else:
             raise ContractError("factory.records_response.next: expected string or integer")
         next_cursor = None if end_value else parsed_next
-        return FactoryRecordsPage(records=records, next_cursor=next_cursor, end=end_value)
+        resume_cursor = parsed_next if parsed_next is not None else _last_record_id(records)
+        return FactoryRecordsPage(
+            records=records,
+            next_cursor=next_cursor,
+            end=end_value,
+            resume_cursor=resume_cursor,
+        )
 
     raw_cursor = root.get("next_cursor")
     next_cursor_legacy: str | None
@@ -188,10 +221,14 @@ def parse_factory_records_response(
     else:
         raise ContractError("factory.records_response.next_cursor: expected string or null")
 
+    resume_legacy = (
+        next_cursor_legacy if next_cursor_legacy is not None else _last_record_id(records)
+    )
     return FactoryRecordsPage(
         records=records,
         next_cursor=next_cursor_legacy,
         end=next_cursor_legacy is None,
+        resume_cursor=resume_legacy,
     )
 
 
@@ -431,6 +468,52 @@ class FactoryApiClient:
         body = self._get_bytes(f"/api/v1/records?{query}", label="/api/v1/records")
         return parse_factory_records_response(body, max_bytes=self._config.max_page_bytes)
 
+    def fetch_records_incremental(
+        self,
+        *,
+        limit: int = 100,
+        max_pages: int = 20,
+        after: str | None = None,
+        agent: str | None = None,
+        types: Sequence[str] | None = None,
+    ) -> FactorySyncBatch:
+        """Paginate GET /api/v1/records and return collected records with resume cursor."""
+        if isinstance(max_pages, bool) or max_pages < 1:
+            raise ContractError("max_pages must be an integer >= 1")
+        collected: list[dict[str, object]] = []
+        seen_cursors: set[str] = set()
+        cursor = after
+        watermark = after
+        pages_fetched = 0
+        reached_end = False
+        if cursor is not None:
+            seen_cursors.add(cursor)
+
+        for _ in range(max_pages):
+            page = self.fetch_records_page(
+                limit=limit, after=cursor, agent=agent, types=types
+            )
+            pages_fetched += 1
+            collected.extend(dict(rec) for rec in page.records)
+            if page.resume_cursor is not None:
+                watermark = page.resume_cursor
+            else:
+                last_id = _last_record_id(page.records)
+                if last_id is not None:
+                    watermark = last_id
+            if page.end or page.next_cursor is None or page.next_cursor in seen_cursors:
+                reached_end = page.end or page.next_cursor is None
+                break
+            seen_cursors.add(page.next_cursor)
+            cursor = page.next_cursor
+
+        return FactorySyncBatch(
+            records=tuple(collected),
+            next_after=watermark,
+            pages_fetched=pages_fetched,
+            reached_end=reached_end,
+        )
+
     def fetch_all_records(
         self,
         *,
@@ -441,25 +524,13 @@ class FactoryApiClient:
         types: Sequence[str] | None = None,
     ) -> tuple[dict[str, object], ...]:
         """Paginate GET /api/v1/records until end, loop detected, or max_pages reached."""
-        if isinstance(max_pages, bool) or max_pages < 1:
-            raise ContractError("max_pages must be an integer >= 1")
-        collected: list[dict[str, object]] = []
-        seen_cursors: set[str] = set()
-        cursor = after
-        if cursor is not None:
-            seen_cursors.add(cursor)
-
-        for _ in range(max_pages):
-            page = self.fetch_records_page(
-                limit=limit, after=cursor, agent=agent, types=types
-            )
-            collected.extend(dict(rec) for rec in page.records)
-            if page.end or page.next_cursor is None or page.next_cursor in seen_cursors:
-                break
-            seen_cursors.add(page.next_cursor)
-            cursor = page.next_cursor
-
-        return tuple(collected)
+        return self.fetch_records_incremental(
+            limit=limit,
+            max_pages=max_pages,
+            after=after,
+            agent=agent,
+            types=types,
+        ).records
 
     def fetch_agents_page(
         self,

@@ -229,3 +229,52 @@ class TestVault(unittest.TestCase):
                 0,
                 msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
             )
+
+    def test_promote_is_monotonic_and_atomic(self) -> None:
+        raw_pending = parse_trajectory_record(
+            {
+                "schema_version": "1.0",
+                "attempt_id": "att-prom",
+                "parent_attempt_id": None,
+                "run_id": "run-prom",
+                "task_key": "repo/task-prom",
+                "slot_id": "slot-primary",
+                "policy_id": "ucb1-v1",
+                "policy_params": {"exploration_c": 1.0},
+                "eval_score": 1.0,
+                "sealed_eval_passed": False,
+                "pr_merged": False,
+                "incident_free_24h": False,
+                "scrubbed": True,
+                "outcome": "success",
+                "created_at": "2026-12-20T10:00:00Z",
+                "steps": [],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault = TrajectoryVault(Path(tmpdir) / "vault.jsonl")
+            vault.append(raw_pending)
+
+            with self.assertRaises(ContractError):
+                vault.promote(AttemptId("missing"), sealed_eval_passed=True)
+
+            step1 = vault.promote(AttemptId("att-prom"), sealed_eval_passed=True)
+            self.assertTrue(step1.sealed_eval_passed)
+            self.assertFalse(step1.passes_triple_filter())
+
+            with self.assertRaises(ContractError):
+                vault.promote(AttemptId("att-prom"), sealed_eval_passed=False)
+
+            step2 = vault.promote(
+                AttemptId("att-prom"),
+                pr_merged=True,
+                incident_free_24h=True,
+            )
+            self.assertTrue(step2.passes_triple_filter())
+            reloaded = vault.get(AttemptId("att-prom"))
+            self.assertEqual(reloaded, step2)
+
+            with self.assertRaises(ContractError):
+                vault.promote(AttemptId("att-prom"), pr_merged=False)
+            with self.assertRaises(ContractError):
+                vault.promote(AttemptId("att-prom"), incident_free_24h=False)

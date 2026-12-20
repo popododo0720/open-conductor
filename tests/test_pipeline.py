@@ -14,9 +14,12 @@ from open_conductor.factory_client import (
     FactoryAgentSummary,
     FactoryApiClient,
     FactoryClientConfig,
+    FactoryLoginSummary,
 )
 from open_conductor.pipeline import (
+    apply_route_to_factory,
     filter_policy_by_overlay,
+    filter_ready_slots,
     map_agents_to_slots,
     run_pipeline_cycle,
     verify_factory_live,
@@ -603,3 +606,173 @@ class TestPipeline(unittest.TestCase):
             )
             slots_seen = {rec.slot_id for rec in TrajectoryVault(vault_path).load_all()}
             self.assertEqual(slots_seen, {SlotId("slot-codex"), SlotId("slot-pi")})
+
+    def test_filter_ready_slots_and_fallback_when_all_unready(self) -> None:
+        policy = RouterPolicy(
+            schema_version="1.0",
+            policy_id=PolicyId("ucb1-ready"),
+            exploration_c=1.0,
+            slots=(
+                SlotSpec(SlotId("slot-codex"), 1, 3, 60, 30),
+                SlotSpec(SlotId("slot-antigravity"), 2, 3, 60, 30),
+                SlotSpec(SlotId("slot-opencode"), 3, 3, 60, 30),
+            ),
+            fallback_order=(
+                SlotId("slot-antigravity"),
+                SlotId("slot-codex"),
+                SlotId("slot-opencode"),
+            ),
+        )
+        overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="ready-check",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-codex"): LocalSlotBinding(
+                        endpoint_ref="cli://codex",
+                        model_ref="gpt-example",
+                        api_key_env=None,
+                        adapter="codex-cli-v1",
+                        harness_name="codex",
+                    ),
+                    SlotId("slot-antigravity"): LocalSlotBinding(
+                        endpoint_ref="cli://antigravity",
+                        model_ref="agy-example",
+                        api_key_env=None,
+                        adapter="antigravity-cli-v1",
+                        harness_name="agy",
+                    ),
+                    SlotId("slot-opencode"): LocalSlotBinding(
+                        endpoint_ref="cli://opencode",
+                        model_ref="omo-example",
+                        api_key_env=None,
+                        adapter="opencode-cli-v1",
+                        harness_name="omo",
+                    ),
+                }
+            ),
+        )
+        reg = create_default_registry(discover_entry_points=False)
+        logins = (
+            FactoryLoginSummary("lg_c", "codex", "grp-codex", "ready"),
+            FactoryLoginSummary("lg_a", "agy", "grp-agy", "needs_human"),
+            FactoryLoginSummary("lg_o", "omo", "grp-omo", "cooling"),
+        )
+        filtered, unready = filter_ready_slots(policy, overlay, logins, registry=reg)
+        self.assertEqual(tuple(s.slot_id for s in filtered.slots), (SlotId("slot-codex"),))
+        self.assertEqual(
+            unready,
+            (SlotId("slot-antigravity"), SlotId("slot-opencode")),
+        )
+        self.assertEqual(filtered.fallback_order, (SlotId("slot-codex"),))
+
+        all_down = (
+            FactoryLoginSummary("lg_c", "codex", "grp-codex", "needs_human"),
+            FactoryLoginSummary("lg_a", "agy", "grp-agy", "needs_human"),
+            FactoryLoginSummary("lg_o", "omo", "grp-omo", "needs_human"),
+        )
+        fallback_policy, all_unready = filter_ready_slots(policy, overlay, all_down, registry=reg)
+        self.assertEqual(fallback_policy, policy)
+        self.assertEqual(
+            all_unready,
+            (
+                SlotId("slot-codex"),
+                SlotId("slot-antigravity"),
+                SlotId("slot-opencode"),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            report = run_pipeline_cycle(
+                policy,
+                _harness_config(),
+                Path(tmpdir) / "vault.jsonl",
+                root,
+                overlay=overlay,
+                registry=reg,
+                factory_logins=logins,
+                next_cursor="42",
+                now=datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC),
+            )
+            self.assertEqual(report.selected_slot, SlotId("slot-codex"))
+            self.assertEqual(
+                report.unready_slots,
+                (SlotId("slot-antigravity"), SlotId("slot-opencode")),
+            )
+            self.assertEqual(report.next_cursor, "42")
+
+    def test_apply_route_to_factory_patches_same_harness_only(self) -> None:
+        patched_calls: list[tuple[str, dict[str, object]]] = []
+
+        class _PatchHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_obj: object = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert isinstance(raw_obj, dict)
+                patched_calls.append((self.path, {str(k): v for k, v in raw_obj.items()}))
+                reply = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _PatchHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            overlay = OverlayConfig(
+                schema_version="1.0",
+                overlay_id="route-apply",
+                slots=MappingProxyType(
+                    {
+                        SlotId("slot-codex"): LocalSlotBinding(
+                            endpoint_ref="cli://codex",
+                            model_ref="target-model-v2",
+                            api_key_env=None,
+                            adapter="codex-cli-v1",
+                            harness_name="codex",
+                        ),
+                        SlotId("slot-opencode"): LocalSlotBinding(
+                            endpoint_ref="cli://opencode",
+                            model_ref="${CONDUCTOR_OMO_MODEL}",
+                            api_key_env=None,
+                            adapter="opencode-cli-v1",
+                            harness_name="omo",
+                        ),
+                    }
+                ),
+            )
+            agents = (
+                FactoryAgentSummary("ag_c1", "codex-1", "codex", "old-model"),
+                FactoryAgentSummary("ag_c2", "codex-2", "codex", "target-model-v2"),
+                FactoryAgentSummary("ag_c3", "codex-3", "codex", "old-model", deleted=True),
+                FactoryAgentSummary("ag_o1", "omo-1", "omo", "other-model"),
+            )
+            reg = create_default_registry(discover_entry_points=False)
+            patched = apply_route_to_factory(
+                client, agents, overlay, SlotId("slot-codex"), registry=reg
+            )
+            self.assertEqual(patched, ("ag_c1",))
+            self.assertEqual(
+                patched_calls,
+                [("/api/v1/agents/ag_c1", {"model": "target-model-v2"})],
+            )
+            skipped_env_ref = apply_route_to_factory(
+                client, agents, overlay, SlotId("slot-opencode"), registry=reg
+            )
+            self.assertEqual(skipped_env_ref, ())
+        finally:
+            server.shutdown()
+            server.server_close()

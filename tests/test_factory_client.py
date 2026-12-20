@@ -423,6 +423,88 @@ class TestFactoryClient(unittest.TestCase):
                 parse_factory_logins_response(
                     b'{"logins": [{"id": "lg_1", "harness": "codex", "group": "g", "state": {}}]}'
                 )
+
+            batch = client.fetch_records_incremental(
+                limit=10,
+                max_pages=5,
+                agent="ag_01",
+                types=("step_end", "turn_end"),
+            )
+            self.assertEqual(len(batch.records), 1)
+            self.assertEqual(batch.next_after, "4")
+            self.assertTrue(batch.reached_end)
+            self.assertEqual(batch.pages_fetched, 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_fetch_records_incremental_tracks_resume_cursor_across_calls(self) -> None:
+        seen_after: list[str | None] = []
+
+        class _IncHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                params = parse_qs(parsed.query)
+                after = params.get("after", [None])[0]
+                seen_after.append(after)
+                if after is None:
+                    body: dict[str, object] = {
+                        "records": [
+                            {
+                                "id": 10,
+                                "source": "adapter",
+                                "at": "2026-12-20T10:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            }
+                        ],
+                        "next": 10,
+                        "end": True,
+                    }
+                else:
+                    body = {"records": [], "next": 10, "end": True}
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _IncHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            first = client.fetch_records_incremental(limit=10, max_pages=2)
+            self.assertEqual(len(first.records), 1)
+            self.assertEqual(first.next_after, "10")
+            self.assertTrue(first.reached_end)
+
+            second = client.fetch_records_incremental(
+                limit=10,
+                max_pages=2,
+                after=first.next_after,
+            )
+            self.assertEqual(second.records, ())
+            self.assertEqual(second.next_after, "10")
+            self.assertEqual(seen_after, [None, "10"])
+
+            parsed_list = parse_factory_records_response(json.dumps([{"id": 7}]).encode("utf-8"))
+            self.assertEqual(parsed_list.resume_cursor, "7")
+            self.assertIsNone(parsed_list.next_cursor)
+
+            parsed_legacy = parse_factory_records_response(
+                json.dumps({"records": [{"id": "ev_9"}], "next_cursor": None}).encode("utf-8")
+            )
+            self.assertEqual(parsed_legacy.resume_cursor, "ev_9")
         finally:
             server.shutdown()
             server.server_close()

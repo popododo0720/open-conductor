@@ -43,6 +43,9 @@ class CycleReport:
     replay_samples: int
     evolution_proposals: int
     distillation_ready: bool
+    unready_slots: tuple[SlotId, ...] = ()
+    applied_patches: tuple[str, ...] = ()
+    next_cursor: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +114,105 @@ def filter_policy_by_overlay(
         fallback_order=filtered_fallback,
     )
     return filtered_policy, skipped_slots
+
+
+def filter_ready_slots(
+    policy: RouterPolicy,
+    overlay: OverlayConfig | None,
+    logins: Sequence[FactoryLoginSummary],
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+) -> tuple[RouterPolicy, tuple[SlotId, ...]]:
+    """Exclude slots whose harness logins exist yet none are ready, falling back if all down."""
+    if overlay is None or not logins:
+        return policy, ()
+
+    effective_registry = registry if registry is not None else create_default_registry()
+    states_by_harness: dict[str, set[str]] = {}
+    for login in logins:
+        states_by_harness.setdefault(login.harness, set()).add(login.state_type)
+
+    ready_slots = []
+    unready_slots: list[SlotId] = []
+    for slot in policy.slots:
+        binding = overlay.slots.get(slot.slot_id)
+        if binding is None or not binding.enabled:
+            ready_slots.append(slot)
+            continue
+        adapter = effective_registry.resolve_for_binding(
+            slot.slot_id,
+            binding,
+            load_plugins=load_plugins,
+        )
+        harness_name = adapter.resolve_runtime(slot.slot_id, binding, env={}).harness_name
+        login_states = states_by_harness.get(harness_name)
+        if login_states is not None and "ready" not in login_states:
+            unready_slots.append(slot.slot_id)
+            continue
+        ready_slots.append(slot)
+
+    if not unready_slots:
+        return policy, ()
+    if not ready_slots:
+        return policy, tuple(unready_slots)
+
+    ready_id_set = frozenset(slot.slot_id for slot in ready_slots)
+    filtered_fallback = tuple(
+        slot_id for slot_id in policy.fallback_order if slot_id in ready_id_set
+    )
+    if not filtered_fallback:
+        filtered_fallback = tuple(
+            slot.slot_id
+            for slot in sorted(ready_slots, key=lambda item: (item.priority, str(item.slot_id)))
+        )
+
+    filtered_policy = RouterPolicy(
+        schema_version=policy.schema_version,
+        policy_id=policy.policy_id,
+        exploration_c=policy.exploration_c,
+        slots=tuple(ready_slots),
+        fallback_order=filtered_fallback,
+    )
+    return filtered_policy, tuple(unready_slots)
+
+
+def apply_route_to_factory(
+    client: FactoryApiClient,
+    agents: Sequence[FactoryAgentSummary],
+    overlay: OverlayConfig,
+    selected_slot: SlotId,
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+) -> tuple[str, ...]:
+    """Patch live same-harness Factory agents to match the selected slot's model."""
+    binding = overlay.slots.get(selected_slot)
+    if binding is None or not binding.enabled or binding.model_ref.startswith("${"):
+        return ()
+
+    effective_registry = registry if registry is not None else create_default_registry()
+    adapter = effective_registry.resolve_for_binding(
+        selected_slot,
+        binding,
+        load_plugins=load_plugins,
+    )
+    harness_name = adapter.resolve_runtime(selected_slot, binding, env={}).harness_name
+
+    patched: list[str] = []
+    for agent in sorted(agents, key=lambda item: item.agent_id):
+        if agent.deleted or agent.harness != harness_name:
+            continue
+        if agent.model == binding.model_ref:
+            continue
+        client.patch_agent(
+            agent_id=agent.agent_id,
+            current_harness=agent.harness,
+            target_harness=harness_name,
+            model=binding.model_ref,
+        )
+        patched.append(agent.agent_id)
+    return tuple(patched)
 
 
 def map_agents_to_slots(
@@ -241,6 +343,7 @@ def run_pipeline_cycle(
     registry: AdapterRegistry | None = None,
     load_plugins: bool = False,
     raw_factory_records: Sequence[Mapping[str, object]] = (),
+    factory_logins: Sequence[FactoryLoginSummary] = (),
     agent_slot_map: Mapping[str, SlotId] | None = None,
     ingest_slot_id: SlotId | None = None,
     ingest_policy_id: PolicyId | None = None,
@@ -248,6 +351,8 @@ def run_pipeline_cycle(
     now: datetime | None = None,
     delta_config: DeltaFilterConfig | None = None,
     local_distillation_slot: SlotId | None = None,
+    next_cursor: str | None = None,
+    applied_patches: tuple[str, ...] = (),
 ) -> CycleReport:
     """Run one end-to-end self-improvement cycle without requiring local inference."""
     effective_now = now if now is not None else datetime.now(UTC)
@@ -259,6 +364,13 @@ def run_pipeline_cycle(
     active_policy, skipped_slots = filter_policy_by_overlay(
         policy,
         overlay,
+        registry=effective_registry,
+        load_plugins=load_plugins,
+    )
+    routable_policy, unready_slots = filter_ready_slots(
+        active_policy,
+        overlay,
+        factory_logins,
         registry=effective_registry,
         load_plugins=load_plugins,
     )
@@ -315,7 +427,7 @@ def run_pipeline_cycle(
     all_records = vault.load_all()
     admitted = filter_admitted_records(all_records)
 
-    router = UCB1Router(active_policy)
+    router = UCB1Router(routable_policy)
     router.seed_from_records(all_records)
     decision = router.select_slot(now=effective_now)
 
@@ -353,4 +465,7 @@ def run_pipeline_cycle(
         replay_samples=len(samples),
         evolution_proposals=len(proposals),
         distillation_ready=distillation_ready,
+        unready_slots=unready_slots,
+        applied_patches=applied_patches,
+        next_cursor=next_cursor,
     )

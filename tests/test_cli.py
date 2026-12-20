@@ -941,3 +941,359 @@ class TestCli(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_t14_incremental_state_login_routing_apply_route_and_serve(self) -> None:
+        multi_policy = str(REPO_ROOT / "overlays" / "example" / "multi-agent.policy.example.json")
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+        patched: list[tuple[str, dict[str, object]]] = []
+        seen_after: list[str | None] = []
+
+        class _LiveRuntimeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/agents":
+                    body: dict[str, object] = {
+                        "agents": [
+                            {
+                                "id": "ag_codex",
+                                "name": "plug-codex",
+                                "harness": "codex",
+                                "model": "old-model",
+                            },
+                            {
+                                "id": "ag_omo",
+                                "name": "plug-omo",
+                                "harness": "omo",
+                                "model": "free-model",
+                            },
+                        ],
+                        "next": "",
+                        "end": True,
+                    }
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_c",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "ready"},
+                            },
+                            {
+                                "id": "lg_o",
+                                "harness": "omo",
+                                "group": "grp-omo",
+                                "state": {"type": "needs_human", "why": "missing"},
+                            },
+                        ]
+                    }
+                elif parsed.path == "/api/v1/records":
+                    after = parse_qs(parsed.query).get("after", [None])[0]
+                    seen_after.append(after)
+                    if after is None:
+                        body = {
+                            "records": [
+                                {
+                                    "id": 100,
+                                    "agent": "ag_codex",
+                                    "turn": "tu_inc_1",
+                                    "source": "adapter",
+                                    "pod_run": "pr_inc",
+                                    "seq": 1,
+                                    "at": "2026-12-20T12:00:00Z",
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "completed"},
+                                }
+                            ],
+                            "next": 100,
+                            "end": True,
+                        }
+                    else:
+                        body = {"records": [], "next": 100, "end": True}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_obj: object = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert isinstance(raw_obj, dict)
+                patched.append((self.path, {str(k): v for k, v in raw_obj.items()}))
+                encoded = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LiveRuntimeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                overlay_path = tmp / "overlay.json"
+                overlay_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "overlay_id": "t14-live",
+                            "slots": {
+                                "slot-codex": {
+                                    "enabled": True,
+                                    "endpoint_ref": "cli://codex",
+                                    "model_ref": "codex-target-model",
+                                    "api_key_env": None,
+                                    "adapter": "codex-cli-v1",
+                                    "harness_name": "codex",
+                                },
+                                "slot-opencode": {
+                                    "enabled": True,
+                                    "endpoint_ref": "cli://opencode",
+                                    "model_ref": "free-model",
+                                    "api_key_env": None,
+                                    "adapter": "opencode-cli-v1",
+                                    "harness_name": "omo",
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                vault_path = tmp / "vault.jsonl"
+                state_path = tmp / "state.json"
+                repo_dir = tmp / "repo"
+                repo_dir.mkdir()
+
+                serve_proc = _run_cli(
+                    "serve",
+                    multi_policy,
+                    harness_cfg,
+                    str(vault_path),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    str(overlay_path),
+                    "--server-url",
+                    server_url,
+                    "--state-file",
+                    str(state_path),
+                    "--apply-route",
+                    "--interval-seconds",
+                    "0",
+                    "--max-cycles",
+                    "2",
+                )
+                self.assertEqual(serve_proc.returncode, 0, msg=serve_proc.stderr)
+                cycle_outputs = [
+                    json.loads(line)
+                    for line in serve_proc.stdout.splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(cycle_outputs), 2)
+                self.assertEqual(cycle_outputs[0]["imported_records"], 1)
+                self.assertEqual(cycle_outputs[0]["selected_slot"], "slot-codex")
+                self.assertEqual(cycle_outputs[0]["unready_slots"], ["slot-opencode"])
+                self.assertEqual(cycle_outputs[0]["applied_patches"], ["ag_codex"])
+                self.assertEqual(cycle_outputs[0]["next_cursor"], "100")
+                self.assertEqual(cycle_outputs[1]["imported_records"], 0)
+                self.assertEqual(cycle_outputs[1]["next_cursor"], "100")
+                self.assertEqual(seen_after, [None, "100"])
+                self.assertEqual(
+                    patched,
+                    [
+                        ("/api/v1/agents/ag_codex", {"model": "codex-target-model"}),
+                        ("/api/v1/agents/ag_codex", {"model": "codex-target-model"}),
+                    ],
+                )
+
+                validate_state = _run_cli("validate-contract", "sync-state", str(state_path))
+                self.assertEqual(validate_state.returncode, 0, msg=validate_state.stderr)
+                persisted = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["total_cycles"], 2)
+                self.assertEqual(persisted["total_records_imported"], 1)
+                self.assertEqual(persisted["last_record_cursor"], "100")
+
+                promote_pending = _run_cli(
+                    "promote-vault",
+                    str(vault_path),
+                    "--attempt-id",
+                    "tu_inc_1.a1",
+                    "--sealed-eval",
+                    "passed",
+                    "--now",
+                    "2026-12-20T12:10:00Z",
+                )
+                self.assertEqual(promote_pending.returncode, 0, msg=promote_pending.stderr)
+                self.assertEqual(json.loads(promote_pending.stdout)["state"], "sealed_passed")
+
+                promote_admitted = _run_cli(
+                    "promote-vault",
+                    str(vault_path),
+                    "--attempt-id",
+                    "tu_inc_1.a1",
+                    "--pr-merged-at",
+                    "2026-12-20T12:15:00Z",
+                    "--now",
+                    "2026-12-21T12:15:00Z",
+                )
+                self.assertEqual(promote_admitted.returncode, 0, msg=promote_admitted.stderr)
+                admitted_payload = json.loads(promote_admitted.stdout)
+                self.assertTrue(admitted_payload["admitted"])
+                self.assertTrue(admitted_payload["passes_triple_filter"])
+
+                sync_vault = tmp / "sync.jsonl"
+                sync_state = tmp / "sync-state.json"
+                sync_proc = _run_cli(
+                    "factory-sync",
+                    "--server-url",
+                    server_url,
+                    "--slot-id",
+                    "slot-codex",
+                    "--policy-id",
+                    "ucb1-multi-v1",
+                    "--task-key",
+                    "factory/sync",
+                    "--state-file",
+                    str(sync_state),
+                    "--output",
+                    str(sync_vault),
+                )
+                self.assertEqual(sync_proc.returncode, 0, msg=sync_proc.stderr)
+                self.assertEqual(json.loads(sync_proc.stdout)["next_cursor"], "100")
+
+                sync_proc_2 = _run_cli(
+                    "factory-sync",
+                    "--server-url",
+                    server_url,
+                    "--slot-id",
+                    "slot-codex",
+                    "--policy-id",
+                    "ucb1-multi-v1",
+                    "--task-key",
+                    "factory/sync",
+                    "--state-file",
+                    str(sync_state),
+                    "--output",
+                    str(sync_vault),
+                )
+                self.assertEqual(sync_proc_2.returncode, 0, msg=sync_proc_2.stderr)
+                self.assertEqual(json.loads(sync_proc_2.stdout)["imported"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_evolve_weekly_cli_accepts_and_rejects_proposals(self) -> None:
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vault_path = tmp / "vault.jsonl"
+            root = {
+                "schema_version": "1.0",
+                "attempt_id": "att-r",
+                "parent_attempt_id": None,
+                "run_id": "run-r",
+                "task_key": "repo/evo",
+                "slot_id": "slot-codex",
+                "policy_id": "ucb1-v1",
+                "policy_params": {"part_instructions_concise": False},
+                "eval_score": 0.5,
+                "sealed_eval_passed": True,
+                "pr_merged": True,
+                "incident_free_24h": True,
+                "scrubbed": True,
+                "outcome": "success",
+                "created_at": "2026-12-20T10:00:00Z",
+                "steps": [],
+            }
+            better = dict(root)
+            better["attempt_id"] = "att-b"
+            better["parent_attempt_id"] = "att-r"
+            better["policy_params"] = {"part_instructions_concise": True}
+            better["eval_score"] = 0.9
+            vault_path.write_text(
+                json.dumps(root) + "\n" + json.dumps(better) + "\n",
+                encoding="utf-8",
+            )
+
+            pass_probes = tmp / "pass.json"
+            pass_probes.write_text(
+                json.dumps(
+                    {
+                        "baseline_golden": 0.95,
+                        "baseline_holdout": 0.9,
+                        "default_golden": 0.97,
+                        "default_holdout": 0.92,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_proc = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+            ok_payload = json.loads(ok_proc.stdout)
+            self.assertEqual(ok_payload["touched_parts"], ["instructions"])
+            self.assertEqual(len(ok_payload["accepted_proposals"]), 1)
+            self.assertEqual(
+                ok_payload["composed_patch"],
+                {"instructions": {"concise": True}},
+            )
+
+            bad_probes = tmp / "bad.json"
+            bad_probes.write_text(
+                json.dumps(
+                    {
+                        "baseline_golden": 0.95,
+                        "baseline_holdout": 0.9,
+                        "default_golden": 0.96,
+                        "default_holdout": 0.85,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rej_proc = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(bad_probes),
+            )
+            self.assertEqual(rej_proc.returncode, 0, msg=rej_proc.stderr)
+            rej_payload = json.loads(rej_proc.stdout)
+            self.assertEqual(rej_payload["accepted_proposals"], [])
+            self.assertEqual(len(rej_payload["rejected_proposals"]), 1)
+            self.assertEqual(
+                rej_payload["probe_outcomes"][0]["reason"],
+                "holdout-gate-failed",
+            )
+
+            invalid_probes = tmp / "invalid.json"
+            invalid_probes.write_text(
+                json.dumps({"baseline_golden": 1.5, "baseline_holdout": 0.9}),
+                encoding="utf-8",
+            )
+            err_proc = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(invalid_probes),
+            )
+            self.assertEqual(err_proc.returncode, 2)
+            self.assertTrue(err_proc.stderr.startswith("error:"))

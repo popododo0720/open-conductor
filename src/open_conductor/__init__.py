@@ -95,13 +95,16 @@ from open_conductor.factory_client import (
     FactoryApiClient,
     FactoryClientConfig,
     FactoryRecordsPage,
+    FactorySyncBatch,
     parse_factory_records_response,
     parse_sse_record_lines,
     validate_factory_server_url,
 )
 from open_conductor.pipeline import (
     CycleReport,
+    apply_route_to_factory,
     filter_policy_by_overlay,
+    filter_ready_slots,
     run_pipeline_cycle,
 )
 from open_conductor.router import (
@@ -118,6 +121,12 @@ from open_conductor.scrubber import (
     check_byom_hygiene,
     scrub_mapping,
     scrub_text,
+)
+from open_conductor.state import (
+    SyncState,
+    SyncStateStore,
+    parse_sync_state,
+    sync_state_to_dict,
 )
 from open_conductor.types import (
     AdapterAuthMode,
@@ -204,6 +213,7 @@ __all__ = [
     "FactoryRecordSource",
     "FactoryRecordsPage",
     "FactoryReplayKey",
+    "FactorySyncBatch",
     "FactoryUsage",
     "HarnessConfig",
     "HarnessPart",
@@ -232,6 +242,8 @@ __all__ = [
     "SlotSpec",
     "SlotStats",
     "StepKind",
+    "SyncState",
+    "SyncStateStore",
     "TaskKey",
     "TraceObserver",
     "TrajectoryRecord",
@@ -241,6 +253,7 @@ __all__ = [
     "UCB1Router",
     "VaultConflictError",
     "VaultStats",
+    "apply_route_to_factory",
     "build_distillation_manifest",
     "build_factory_agent_patch",
     "check_byom_hygiene",
@@ -253,6 +266,7 @@ __all__ = [
     "extract_entries_from_trajectories",
     "filter_admitted_records",
     "filter_policy_by_overlay",
+    "filter_ready_slots",
     "load_contract_schema",
     "map_factory_outcome",
     "merge_and_prune_entries",
@@ -265,6 +279,7 @@ __all__ = [
     "parse_overlay_config",
     "parse_router_policy",
     "parse_sse_record_lines",
+    "parse_sync_state",
     "parse_trajectory_record",
     "probe_proposal",
     "project_factoryd_harnesses",
@@ -277,6 +292,7 @@ __all__ = [
     "scrub_mapping",
     "scrub_text",
     "scrub_trajectory_payload",
+    "sync_state_to_dict",
     "trajectory_to_dict",
     "validate_factory_id",
     "validate_factory_server_url",

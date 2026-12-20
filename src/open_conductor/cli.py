@@ -4,14 +4,21 @@ import argparse
 import json
 import math
 import os
+import signal
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from open_conductor import __version__
 from open_conductor.adapters import create_default_registry
-from open_conductor.admission import filter_admitted_records
+from open_conductor.admission import (
+    AdmissionEvidence,
+    AdmissionState,
+    evaluate_admission,
+    filter_admitted_records,
+)
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.contracts import (
     parse_adapter_plugin_manifest,
@@ -22,24 +29,41 @@ from open_conductor.contracts import (
     parse_trajectory_record,
     scrub_trajectory_payload,
     trajectory_to_dict,
+    validate_public_hygiene,
     write_text_atomic,
 )
-from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
+from open_conductor.evolution import (
+    HarnessProposal,
+    dream_rsi_offline_replay,
+    propose_harness_mutations,
+    run_weekly_evolution,
+)
 from open_conductor.factory_adapter import FactoryConversionResult, convert_factory_records
 from open_conductor.factory_client import (
     FACTORY_MAX_RECORD_PAGE_BYTES,
     FactoryAgentSummary,
     FactoryApiClient,
     FactoryClientConfig,
+    FactoryLoginSummary,
 )
 from open_conductor.pipeline import (
+    apply_route_to_factory,
     filter_policy_by_overlay,
     map_agents_to_slots,
     run_pipeline_cycle,
     verify_factory_live,
 )
 from open_conductor.router import UCB1Router
-from open_conductor.types import AdapterHealthStatus, ContractError, PolicyId, SlotId, TaskKey
+from open_conductor.scrubber import scrub_text
+from open_conductor.state import SyncStateStore, parse_sync_state
+from open_conductor.types import (
+    AdapterHealthStatus,
+    AttemptId,
+    ContractError,
+    PolicyId,
+    SlotId,
+    TaskKey,
+)
 from open_conductor.vault import AppendStatus, TrajectoryVault
 
 ValidatorFn = Callable[[Mapping[str, object]], object]
@@ -50,6 +74,7 @@ _VALIDATORS: dict[str, ValidatorFn] = {
     "harness-config": parse_harness_config,
     "overlay": parse_overlay_config,
     "adapter-plugin": parse_adapter_plugin_manifest,
+    "sync-state": parse_sync_state,
 }
 
 
@@ -146,6 +171,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--limit", type=int, default=100)
     sync_parser.add_argument("--max-pages", type=int, default=20)
     sync_parser.add_argument("--after", type=str, default=None)
+    sync_parser.add_argument("--state-file", type=Path, default=None)
     sync_parser.add_argument("--output", type=Path, default=None)
 
     verify_parser = subparsers.add_parser(
@@ -176,9 +202,57 @@ def _build_parser() -> argparse.ArgumentParser:
     cycle_parser.add_argument("--slot-id", type=str, default=None)
     cycle_parser.add_argument("--task-key", type=str, default=None)
     cycle_parser.add_argument("--now", type=str, default=None)
+    cycle_parser.add_argument("--state-file", type=Path, default=None)
+    cycle_parser.add_argument("--apply-route", action="store_true")
+    cycle_parser.add_argument("--limit", type=int, default=100)
+    cycle_parser.add_argument("--max-pages", type=int, default=20)
     cycle_parser.add_argument("--plugin-dir", type=Path, default=None)
     cycle_parser.add_argument("--include-optional", action="store_true")
     cycle_parser.add_argument("--allow-plugin-refs", action="store_true")
+
+    promote_parser = subparsers.add_parser(
+        "promote-vault",
+        help="Evaluate and monotonically promote 3x admission flags on a vault record.",
+    )
+    promote_parser.add_argument("vault_path", type=Path)
+    promote_parser.add_argument("--attempt-id", type=str, required=True)
+    promote_parser.add_argument("--sealed-eval", choices=["passed", "failed"], default=None)
+    promote_parser.add_argument("--pr-merged-at", type=str, default=None)
+    promote_parser.add_argument("--pr-closed-unmerged", action="store_true")
+    promote_parser.add_argument("--incident", action="store_true")
+    promote_parser.add_argument("--now", type=str, default=None)
+
+    evolve_parser = subparsers.add_parser(
+        "evolve-weekly",
+        help="Run Dream-RSI weekly evolution with Golden and hidden Holdout probe results.",
+    )
+    evolve_parser.add_argument("harness_config_path", type=Path)
+    evolve_parser.add_argument("vault_path", type=Path)
+    evolve_parser.add_argument("--probes", type=Path, required=True)
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Continuously run live incremental Open-Conductor cycles against Factory.",
+    )
+    serve_parser.add_argument("policy_path", type=Path)
+    serve_parser.add_argument("harness_config_path", type=Path)
+    serve_parser.add_argument("vault_path", type=Path)
+    serve_parser.add_argument("--repo-root", type=Path, required=True)
+    serve_parser.add_argument("--overlay", type=Path, default=None)
+    serve_parser.add_argument("--server-url", type=str, default=None)
+    serve_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
+    serve_parser.add_argument("--state-file", type=Path, default=None)
+    serve_parser.add_argument("--apply-route", action="store_true")
+    serve_parser.add_argument("--slot-id", type=str, default=None)
+    serve_parser.add_argument("--task-key", type=str, default=None)
+    serve_parser.add_argument("--plugin-dir", type=Path, default=None)
+    serve_parser.add_argument("--include-optional", action="store_true")
+    serve_parser.add_argument("--allow-plugin-refs", action="store_true")
+    serve_parser.add_argument("--limit", type=int, default=100)
+    serve_parser.add_argument("--max-pages", type=int, default=20)
+    serve_parser.add_argument("--interval-seconds", type=float, default=60.0)
+    serve_parser.add_argument("--max-cycles", type=int, default=0)
+    serve_parser.add_argument("--fail-fast", action="store_true")
 
     adapters_parser = subparsers.add_parser(
         "adapters",
@@ -316,24 +390,32 @@ def _read_ndjson_records(path: Path) -> list[dict[str, object]]:
     return raw_records
 
 
-def _write_converted_records(result: FactoryConversionResult, output: Path | None) -> None:
+def _write_converted_records(
+    result: FactoryConversionResult,
+    output: Path | None,
+    *,
+    next_cursor: str | None = None,
+) -> int:
     if output is not None:
         vault = TrajectoryVault(output)
         added = 0
         for rec in result.records:
             if vault.append(rec) is AppendStatus.ADDED:
                 added += 1
-        summary = {
+        summary: dict[str, object] = {
             "imported": len(result.records),
             "added": added,
             "skipped_deltas": result.skipped_deltas,
             "deduplicated_events": result.deduplicated_events,
             "fallback_triggers": [trig.value for trig in result.fallback_triggers],
         }
+        if next_cursor is not None:
+            summary["next_cursor"] = next_cursor
         print(json.dumps(summary))
-    else:
-        lines = [json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in result.records]
-        sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+        return added
+    lines = [json.dumps(trajectory_to_dict(rec), sort_keys=True) for rec in result.records]
+    sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+    return len(result.records)
 
 
 def _handle_route_select(
@@ -486,6 +568,7 @@ def _handle_factory_sync(
     allow_plugin_refs: bool = False,
     agent: str | None = None,
     raw_types: str | None = None,
+    state_file: Path | None = None,
 ) -> int:
     try:
         resolved_url = (
@@ -499,6 +582,11 @@ def _handle_factory_sync(
             raise ContractError("slot_id must be non-empty")
         if not policy_id.strip() or not task_key.strip():
             raise ContractError("policy_id and task_key must be non-empty")
+
+        state_store = SyncStateStore(state_file) if state_file is not None else None
+        initial_after = after
+        if initial_after is None and state_store is not None:
+            initial_after = state_store.load().last_record_cursor
 
         client = FactoryApiClient(
             FactoryClientConfig(
@@ -537,21 +625,28 @@ def _handle_factory_sync(
             assert slot_id is not None
             fallback_slot_id = SlotId(slot_id)
 
-        raw_records = client.fetch_all_records(
+        batch = client.fetch_records_incremental(
             limit=limit,
             max_pages=max_pages,
-            after=after,
+            after=initial_after,
             agent=agent,
             types=_parse_types_arg(raw_types),
         )
         result = convert_factory_records(
-            raw_records,
+            batch.records,
             slot_id=fallback_slot_id,
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
             agent_slot_map=agent_slot_map or None,
         )
-        _write_converted_records(result, output)
+        _write_converted_records(result, output, next_cursor=batch.next_after)
+        if state_store is not None:
+            state_store.advance(
+                last_record_cursor=batch.next_after,
+                run_at=datetime.now(UTC),
+                selected_slot=None,
+                imported_count=len(result.records),
+            )
     except (ContractError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -628,6 +723,153 @@ def _handle_factory_verify(
     return 0
 
 
+def _execute_single_cycle(
+    policy_path: Path,
+    harness_config_path: Path,
+    vault_path: Path,
+    repo_root: Path,
+    overlay_path: Path | None,
+    factory_records_path: Path | None,
+    server_url: str | None,
+    token_env: str,
+    slot_id: str | None,
+    task_key: str | None,
+    now_dt: datetime,
+    *,
+    state_file: Path | None = None,
+    apply_route: bool = False,
+    limit: int = 100,
+    max_pages: int = 20,
+    plugin_dir: Path | None = None,
+    include_optional: bool = False,
+    allow_plugin_refs: bool = False,
+) -> dict[str, object]:
+    if factory_records_path is not None and server_url is not None:
+        raise ContractError("cannot combine --factory-records and --server-url")
+    policy = parse_router_policy(parse_json_file(policy_path))
+    harness_config = parse_harness_config(parse_json_file(harness_config_path))
+    overlay = (
+        parse_overlay_config(parse_json_file(overlay_path))
+        if overlay_path is not None
+        else None
+    )
+    registry = (
+        create_default_registry(
+            include_optional=include_optional,
+            plugin_dir=plugin_dir,
+        )
+        if overlay is not None
+        else None
+    )
+    state_store = SyncStateStore(state_file) if state_file is not None else None
+    raw_records: Sequence[Mapping[str, object]] = ()
+    agents: tuple[FactoryAgentSummary, ...] = ()
+    logins: tuple[FactoryLoginSummary, ...] = ()
+    agent_slot_map: dict[str, SlotId] = {}
+    next_cursor: str | None = None
+    live_client: FactoryApiClient | None = None
+    if factory_records_path is not None:
+        raw_records = _read_ndjson_records(factory_records_path)
+    elif server_url is not None:
+        live_client = FactoryApiClient(
+            FactoryClientConfig(
+                server_url=server_url,
+                token_env=token_env or None,
+                max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
+            )
+        )
+        if overlay is not None:
+            try:
+                agents = live_client.list_agents()
+            except ContractError as exc:
+                if "HTTP 404" not in str(exc):
+                    raise
+            agent_slot_map = map_agents_to_slots(
+                agents,
+                overlay,
+                registry=registry,
+                load_plugins=allow_plugin_refs,
+            )
+        try:
+            logins = live_client.list_logins()
+        except ContractError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+        initial_after = (
+            state_store.load().last_record_cursor if state_store is not None else None
+        )
+        batch = live_client.fetch_records_incremental(
+            limit=limit,
+            max_pages=max_pages,
+            after=initial_after,
+        )
+        raw_records = batch.records
+        next_cursor = batch.next_after
+
+    ingest_slot: SlotId | None = None
+    if slot_id is not None:
+        if not slot_id.strip():
+            raise ContractError("--slot-id must be non-empty")
+        ingest_slot = SlotId(slot_id)
+    ingest_task: TaskKey | None = None
+    if task_key is not None:
+        if not task_key.strip():
+            raise ContractError("--task-key must be non-empty")
+        ingest_task = TaskKey(task_key)
+
+    report = run_pipeline_cycle(
+        policy,
+        harness_config,
+        vault_path,
+        repo_root,
+        overlay=overlay,
+        registry=registry,
+        load_plugins=allow_plugin_refs,
+        raw_factory_records=raw_records,
+        factory_logins=logins,
+        agent_slot_map=agent_slot_map or None,
+        ingest_slot_id=ingest_slot,
+        ingest_task_key=ingest_task,
+        now=now_dt,
+        next_cursor=next_cursor,
+    )
+    applied_patches: tuple[str, ...] = ()
+    if apply_route and live_client is not None and overlay is not None:
+        applied_patches = apply_route_to_factory(
+            live_client,
+            agents,
+            overlay,
+            report.selected_slot,
+            registry=registry,
+            load_plugins=allow_plugin_refs,
+        )
+    if state_store is not None:
+        state_store.advance(
+            last_record_cursor=report.next_cursor,
+            run_at=now_dt,
+            selected_slot=report.selected_slot,
+            imported_count=report.imported_records,
+        )
+
+    return {
+        "imported_records": report.imported_records,
+        "vault_added": report.vault_added,
+        "vault_total": report.vault_total,
+        "admitted_count": report.admitted_count,
+        "active_slots": [str(sid) for sid in report.active_slots],
+        "skipped_unbound_slots": [str(sid) for sid in report.skipped_unbound_slots],
+        "unready_slots": [str(sid) for sid in report.unready_slots],
+        "selected_slot": str(report.selected_slot),
+        "route_reason": report.route_reason,
+        "applied_patches": list(applied_patches),
+        "next_cursor": report.next_cursor,
+        "compaction_files_written": list(report.compaction_files_written),
+        "replay_samples": report.replay_samples,
+        "evolution_proposals": report.evolution_proposals,
+        "distillation_ready": report.distillation_ready,
+    }
+
+
 def _handle_run_cycle(
     policy_path: Path,
     harness_config_path: Path,
@@ -640,100 +882,317 @@ def _handle_run_cycle(
     slot_id: str | None,
     task_key: str | None,
     raw_now: str | None,
+    state_file: Path | None = None,
+    apply_route: bool = False,
+    limit: int = 100,
+    max_pages: int = 20,
     plugin_dir: Path | None = None,
     include_optional: bool = False,
     allow_plugin_refs: bool = False,
 ) -> int:
     try:
-        if factory_records_path is not None and server_url is not None:
-            raise ContractError("cannot combine --factory-records and --server-url")
-        policy = parse_router_policy(parse_json_file(policy_path))
-        harness_config = parse_harness_config(parse_json_file(harness_config_path))
-        overlay = (
-            parse_overlay_config(parse_json_file(overlay_path))
-            if overlay_path is not None
-            else None
-        )
-        registry = (
-            create_default_registry(
-                include_optional=include_optional,
-                plugin_dir=plugin_dir,
-            )
-            if overlay is not None
-            else None
-        )
         now_dt = _parse_rfc3339_now(raw_now)
-        raw_records: Sequence[Mapping[str, object]] = ()
-        agent_slot_map: dict[str, SlotId] = {}
-        if factory_records_path is not None:
-            raw_records = _read_ndjson_records(factory_records_path)
-        elif server_url is not None:
-            client = FactoryApiClient(
-                FactoryClientConfig(
-                    server_url=server_url,
-                    token_env=token_env or None,
-                    max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
-                )
-            )
-            if overlay is not None:
-                agents: tuple[FactoryAgentSummary, ...] = ()
-                try:
-                    agents = client.list_agents()
-                except ContractError as exc:
-                    if "HTTP 404" not in str(exc):
-                        raise
-                agent_slot_map = map_agents_to_slots(
-                    agents,
-                    overlay,
-                    registry=registry,
-                    load_plugins=allow_plugin_refs,
-                )
-            raw_records = client.fetch_all_records()
-
-        ingest_slot: SlotId | None = None
-        if slot_id is not None:
-            if not slot_id.strip():
-                raise ContractError("--slot-id must be non-empty")
-            ingest_slot = SlotId(slot_id)
-        ingest_task: TaskKey | None = None
-        if task_key is not None:
-            if not task_key.strip():
-                raise ContractError("--task-key must be non-empty")
-            ingest_task = TaskKey(task_key)
-
-        report = run_pipeline_cycle(
-            policy,
-            harness_config,
+        payload = _execute_single_cycle(
+            policy_path,
+            harness_config_path,
             vault_path,
             repo_root,
-            overlay=overlay,
-            registry=registry,
-            load_plugins=allow_plugin_refs,
-            raw_factory_records=raw_records,
-            agent_slot_map=agent_slot_map or None,
-            ingest_slot_id=ingest_slot,
-            ingest_task_key=ingest_task,
-            now=now_dt,
+            overlay_path,
+            factory_records_path,
+            server_url,
+            token_env,
+            slot_id,
+            task_key,
+            now_dt,
+            state_file=state_file,
+            apply_route=apply_route,
+            limit=limit,
+            max_pages=max_pages,
+            plugin_dir=plugin_dir,
+            include_optional=include_optional,
+            allow_plugin_refs=allow_plugin_refs,
         )
     except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    print(json.dumps(payload))
+    return 0
+
+
+def _handle_promote_vault(
+    vault_path: Path,
+    attempt_id_str: str,
+    sealed_eval: str | None,
+    pr_merged_at_raw: str | None,
+    pr_closed_unmerged: bool,
+    incident_reported: bool,
+    raw_now: str | None,
+) -> int:
+    try:
+        if not attempt_id_str.strip():
+            raise ContractError("--attempt-id must be non-empty")
+        attempt_id = AttemptId(attempt_id_str)
+        vault = TrajectoryVault(vault_path)
+        record = vault.get(attempt_id)
+        if record is None:
+            raise ContractError(f"unknown attempt_id {attempt_id!r}")
+        now_dt = _parse_rfc3339_now(raw_now)
+        pr_merged_at: datetime | None = None
+        if pr_merged_at_raw is not None:
+            pr_merged_at = _parse_rfc3339_now(pr_merged_at_raw)
+
+        if sealed_eval == "passed":
+            sealed_val: bool | None = True
+        elif sealed_eval == "failed":
+            sealed_val = False
+        elif record.sealed_eval_passed:
+            sealed_val = True
+        else:
+            sealed_val = None
+
+        decision = evaluate_admission(
+            AdmissionEvidence(
+                attempt_id=attempt_id,
+                scrubbed=record.scrubbed,
+                outcome=record.outcome,
+                sealed_eval_passed=sealed_val,
+                pr_merged_at=pr_merged_at,
+                pr_closed_unmerged=pr_closed_unmerged,
+                incident_reported=incident_reported,
+            ),
+            now=now_dt,
+        )
+        promote_sealed: bool | None = True if sealed_val is True else None
+        promote_merged: bool | None = (
+            True
+            if pr_merged_at is not None
+            and decision.state in (AdmissionState.PR_MERGED, AdmissionState.ADMITTED)
+            else None
+        )
+        promote_incident_free: bool | None = (
+            True if decision.state is AdmissionState.ADMITTED else None
+        )
+        updated = record
+        if any(
+            flag is not None
+            for flag in (promote_sealed, promote_merged, promote_incident_free)
+        ):
+            updated = vault.promote(
+                attempt_id,
+                sealed_eval_passed=promote_sealed,
+                pr_merged=promote_merged,
+                incident_free_24h=promote_incident_free,
+            )
+    except (ContractError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     payload = {
-        "imported_records": report.imported_records,
-        "vault_added": report.vault_added,
-        "vault_total": report.vault_total,
-        "admitted_count": report.admitted_count,
-        "active_slots": [str(sid) for sid in report.active_slots],
-        "skipped_unbound_slots": [str(sid) for sid in report.skipped_unbound_slots],
-        "selected_slot": str(report.selected_slot),
-        "route_reason": report.route_reason,
-        "compaction_files_written": list(report.compaction_files_written),
-        "replay_samples": report.replay_samples,
-        "evolution_proposals": report.evolution_proposals,
-        "distillation_ready": report.distillation_ready,
+        "attempt_id": str(updated.attempt_id),
+        "state": decision.state.value,
+        "admitted": decision.admitted,
+        "reason": decision.reason,
+        "passes_triple_filter": updated.passes_triple_filter(),
     }
     print(json.dumps(payload))
+    return 0
+
+
+def _require_probe_rate(value: object, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ContractError(f"{field}: expected finite number in [0.0, 1.0]")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0 or num > 1.0:
+        raise ContractError(f"{field}: expected finite number in [0.0, 1.0]")
+    return num
+
+
+def _handle_evolve_weekly(
+    harness_config_path: Path,
+    vault_path: Path,
+    probes_path: Path,
+) -> int:
+    try:
+        config = parse_harness_config(parse_json_file(harness_config_path))
+        records = TrajectoryVault(vault_path).load_all()
+        probes_raw = parse_json_file(probes_path)
+        validate_public_hygiene(probes_raw, field="probes")
+        allowed_keys = frozenset(
+            {
+                "baseline_golden",
+                "baseline_holdout",
+                "default_golden",
+                "default_holdout",
+                "proposals",
+            }
+        )
+        extra = sorted(frozenset(probes_raw.keys()) - allowed_keys)
+        if extra:
+            raise ContractError(f"probes: unexpected keys: {', '.join(extra)}")
+        if "baseline_golden" not in probes_raw or "baseline_holdout" not in probes_raw:
+            raise ContractError("probes: baseline_golden and baseline_holdout are required")
+        base_golden = _require_probe_rate(probes_raw["baseline_golden"], "probes.baseline_golden")
+        base_holdout = _require_probe_rate(
+            probes_raw["baseline_holdout"], "probes.baseline_holdout"
+        )
+        default_golden = (
+            _require_probe_rate(probes_raw["default_golden"], "probes.default_golden")
+            if "default_golden" in probes_raw
+            else base_golden
+        )
+        default_holdout = (
+            _require_probe_rate(probes_raw["default_holdout"], "probes.default_holdout")
+            if "default_holdout" in probes_raw
+            else base_holdout
+        )
+        per_proposal: dict[str, tuple[float, float]] = {}
+        if "proposals" in probes_raw:
+            raw_map = probes_raw["proposals"]
+            if not isinstance(raw_map, Mapping):
+                raise ContractError("probes.proposals: expected JSON object")
+            for prop_id, entry in raw_map.items():
+                if not isinstance(prop_id, str) or not prop_id.strip():
+                    raise ContractError("probes.proposals: keys must be non-empty strings")
+                if not isinstance(entry, Mapping):
+                    raise ContractError(f"probes.proposals.{prop_id}: expected JSON object")
+                entry_keys = frozenset(entry.keys())
+                if entry_keys != frozenset({"golden", "holdout"}):
+                    raise ContractError(
+                        f"probes.proposals.{prop_id}: exact keys golden, holdout required"
+                    )
+                cand_g = _require_probe_rate(entry["golden"], f"probes.proposals.{prop_id}.golden")
+                cand_h = _require_probe_rate(
+                    entry["holdout"], f"probes.proposals.{prop_id}.holdout"
+                )
+                per_proposal[prop_id] = (cand_g, cand_h)
+
+        def _probe_fn(proposal: HarnessProposal) -> tuple[float, float]:
+            return per_proposal.get(proposal.proposal_id, (default_golden, default_holdout))
+
+        plan = run_weekly_evolution(
+            records,
+            config,
+            probe_fn=_probe_fn,
+            baseline_golden=base_golden,
+            baseline_holdout=base_holdout,
+        )
+    except (ContractError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "accepted_proposals": [prop.proposal_id for prop in plan.accepted_proposals],
+        "rejected_proposals": [prop.proposal_id for prop in plan.rejected_proposals],
+        "touched_parts": [part.value for part in plan.touched_parts],
+        "composed_patch": {
+            part.value: dict(patch) for part, patch in plan.composed_patch.items()
+        },
+        "probe_outcomes": [
+            {
+                "proposal_id": out.proposal_id,
+                "target_part": out.target_part.value,
+                "golden_pass_rate": out.golden_pass_rate,
+                "holdout_pass_rate": out.holdout_pass_rate,
+                "passed_golden": out.passed_golden,
+                "passed_holdout": out.passed_holdout,
+                "accepted": out.accepted,
+                "reason": out.reason,
+            }
+            for out in plan.probe_outcomes
+        ],
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def _handle_serve(
+    policy_path: Path,
+    harness_config_path: Path,
+    vault_path: Path,
+    repo_root: Path,
+    overlay_path: Path | None,
+    server_url: str | None,
+    token_env: str,
+    state_file: Path | None,
+    apply_route: bool,
+    slot_id: str | None,
+    task_key: str | None,
+    plugin_dir: Path | None,
+    include_optional: bool,
+    allow_plugin_refs: bool,
+    limit: int,
+    max_pages: int,
+    interval_seconds: float,
+    max_cycles: int,
+    fail_fast: bool,
+) -> int:
+    resolved_url = server_url if server_url is not None else os.environ.get("FACTORY_SERVER_URL")
+    if not resolved_url:
+        print(
+            "error: server_url or FACTORY_SERVER_URL environment variable is required",
+            file=sys.stderr,
+        )
+        return 2
+    if not math.isfinite(interval_seconds) or interval_seconds < 0.0:
+        print("error: --interval-seconds must be a finite number >= 0", file=sys.stderr)
+        return 2
+    if isinstance(max_cycles, bool) or max_cycles < 0:
+        print("error: --max-cycles must be an integer >= 0", file=sys.stderr)
+        return 2
+
+    stop_event = threading.Event()
+
+    def _on_signal(signum: int, frame: object) -> None:
+        del signum, frame
+        stop_event.set()
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    cycle_num = 0
+    try:
+        while not stop_event.is_set() and (max_cycles == 0 or cycle_num < max_cycles):
+            cycle_num += 1
+            try:
+                payload = _execute_single_cycle(
+                    policy_path,
+                    harness_config_path,
+                    vault_path,
+                    repo_root,
+                    overlay_path,
+                    None,
+                    resolved_url,
+                    token_env,
+                    slot_id,
+                    task_key,
+                    datetime.now(UTC),
+                    state_file=state_file,
+                    apply_route=apply_route,
+                    limit=limit,
+                    max_pages=max_pages,
+                    plugin_dir=plugin_dir,
+                    include_optional=include_optional,
+                    allow_plugin_refs=allow_plugin_refs,
+                )
+                print(json.dumps({"cycle": cycle_num, **payload}), flush=True)
+            except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                safe_msg, _ = scrub_text(str(exc), field="serve.error")
+                print(
+                    json.dumps({"cycle": cycle_num, "error": safe_msg}),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if fail_fast:
+                    return 2
+            if max_cycles != 0 and cycle_num >= max_cycles:
+                break
+            if interval_seconds > 0.0:
+                stop_event.wait(interval_seconds)
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
     return 0
 
 
@@ -901,6 +1360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sync_allow_refs: bool = args.allow_plugin_refs
         sync_agent: str | None = args.agent
         sync_types: str | None = args.types
+        sync_state_file: Path | None = args.state_file
         return _handle_factory_sync(
             sync_url,
             sync_token_env,
@@ -917,6 +1377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sync_allow_refs,
             sync_agent,
             sync_types,
+            sync_state_file,
         )
     if args.command == "factory-verify":
         v_overlay: Path = args.overlay_path
@@ -949,6 +1410,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         c_slot: str | None = args.slot_id
         c_task: str | None = args.task_key
         c_now: str | None = args.now
+        c_state_file: Path | None = args.state_file
+        c_apply_route: bool = args.apply_route
+        c_limit: int = args.limit
+        c_max_pages: int = args.max_pages
         c_plugin_dir: Path | None = args.plugin_dir
         c_include: bool = args.include_optional
         c_allow_refs: bool = args.allow_plugin_refs
@@ -964,9 +1429,76 @@ def main(argv: Sequence[str] | None = None) -> int:
             c_slot,
             c_task,
             c_now,
+            c_state_file,
+            c_apply_route,
+            c_limit,
+            c_max_pages,
             c_plugin_dir,
             c_include,
             c_allow_refs,
+        )
+    if args.command == "promote-vault":
+        p_vault: Path = args.vault_path
+        p_attempt: str = args.attempt_id
+        p_sealed: str | None = args.sealed_eval
+        p_merged_at: str | None = args.pr_merged_at
+        p_closed: bool = args.pr_closed_unmerged
+        p_incident: bool = args.incident
+        p_now: str | None = args.now
+        return _handle_promote_vault(
+            p_vault,
+            p_attempt,
+            p_sealed,
+            p_merged_at,
+            p_closed,
+            p_incident,
+            p_now,
+        )
+    if args.command == "evolve-weekly":
+        ew_harness: Path = args.harness_config_path
+        ew_vault: Path = args.vault_path
+        ew_probes: Path = args.probes
+        return _handle_evolve_weekly(ew_harness, ew_vault, ew_probes)
+    if args.command == "serve":
+        s_policy: Path = args.policy_path
+        s_harness: Path = args.harness_config_path
+        s_vault: Path = args.vault_path
+        s_root: Path = args.repo_root
+        s_overlay: Path | None = args.overlay
+        s_url: str | None = args.server_url
+        s_token_env: str = args.token_env
+        s_state_file: Path | None = args.state_file
+        s_apply_route: bool = args.apply_route
+        s_slot: str | None = args.slot_id
+        s_task: str | None = args.task_key
+        s_plugin_dir: Path | None = args.plugin_dir
+        s_include: bool = args.include_optional
+        s_allow_refs: bool = args.allow_plugin_refs
+        s_limit: int = args.limit
+        s_max_pages: int = args.max_pages
+        s_interval: float = args.interval_seconds
+        s_max_cycles: int = args.max_cycles
+        s_fail_fast: bool = args.fail_fast
+        return _handle_serve(
+            s_policy,
+            s_harness,
+            s_vault,
+            s_root,
+            s_overlay,
+            s_url,
+            s_token_env,
+            s_state_file,
+            s_apply_route,
+            s_slot,
+            s_task,
+            s_plugin_dir,
+            s_include,
+            s_allow_refs,
+            s_limit,
+            s_max_pages,
+            s_interval,
+            s_max_cycles,
+            s_fail_fast,
         )
     if args.command == "adapters":
         subcmd: str | None = args.adapters_command
