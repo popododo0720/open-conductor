@@ -47,8 +47,8 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
 - `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault, with optional `--overlay` multi-agent slot mapping and `--state-file` incremental cursor persistence.
 - `factory-verify`: verify live Factory agents, logins, and records against an overlay configuration (supports `--strict`).
-- `run-cycle`: execute one end-to-end cycle (optional incremental sync/import via `--state-file`, login-aware UCB1 selection, optional same-harness `--apply-route`, 3x admission, sleep compaction, and $0 Dream-RSI evolution).
-- `serve`: run the live incremental Open-Conductor loop continuously against Factory with clean `SIGTERM`/`SIGINT` shutdown and JSONL cycle logs.
+- `run-cycle`: execute one end-to-end cycle (optional incremental sync/import via `--state-file`, automated 3x admission via `--admission-evidence`, login-aware UCB1 selection, optional same-harness `--apply-route` with compacted `PITFALLS.md`/`RUNBOOK.md` instruction injection, sleep compaction, and $0 Dream-RSI evolution).
+- `serve`: run the live incremental Open-Conductor loop continuously against Factory with automated 3x admission promotion (`--admission-evidence`), compacted guidance injection (`--apply-route`), clean `SIGTERM`/`SIGINT` shutdown, and JSONL cycle logs.
 - `adapters list|inspect|check|export-factory`: discover, inspect, validate env readiness (without printing secrets), and export enabled slots to strict `factoryd` `{image, adapter, keeper?}` harness entries.
 
 ## Pluggable Agent Adapter Architecture

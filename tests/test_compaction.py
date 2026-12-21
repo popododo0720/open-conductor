@@ -13,6 +13,7 @@ from open_conductor import (
     parse_harness_config,
     parse_knowledge_markdown,
     parse_trajectory_record,
+    render_compacted_instructions_summary,
     run_sleep_compaction,
 )
 
@@ -209,3 +210,40 @@ class TestCompaction(unittest.TestCase):
 
             second = run_sleep_compaction(root, cfg, (failed_rec,), now=now)
             self.assertEqual(second.files_written, ())
+
+    def test_render_compacted_instructions_summary_bounded_and_deterministic(self) -> None:
+        now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+        cfg = _harness_config(prune_after_days=30)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.assertIsNone(render_compacted_instructions_summary(root, cfg))
+
+            fail_rec = _record(
+                "att-fail-1",
+                task_key="repo/flaky-check",
+                outcome="failure",
+                created_at=now - timedelta(hours=1),
+            )
+            good_rec = _record(
+                "att-good-1",
+                task_key="repo/stable-fix",
+                outcome="success",
+                created_at=now,
+                admitted=True,
+            )
+            run_sleep_compaction(root, cfg, (fail_rec, good_rec), now=now)
+
+            summary = render_compacted_instructions_summary(root, cfg)
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertIn("[Open-Conductor Compacted Guidance]", summary)
+            self.assertIn("Pitfalls:", summary)
+            self.assertIn("Runbook:", summary)
+            self.assertIn("repo/flaky-check", summary)
+            self.assertIn("repo/stable-fix", summary)
+            self.assertEqual(summary, render_compacted_instructions_summary(root, cfg))
+
+            bounded = render_compacted_instructions_summary(root, cfg, max_bytes=96)
+            self.assertIsNotNone(bounded)
+            assert bounded is not None
+            self.assertLessEqual(len(bounded.encode("utf-8")), 96)

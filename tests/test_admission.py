@@ -18,8 +18,11 @@ from open_conductor import (
     ContractError,
     Outcome,
     TrajectoryRecord,
+    TrajectoryVault,
+    apply_admission_promotions,
     evaluate_admission,
     filter_admitted_records,
+    parse_admission_evidence_file,
     parse_trajectory_record,
 )
 
@@ -46,7 +49,13 @@ def _find_bunx() -> str | None:
     return None
 
 
-def _record(attempt_id: str, *, pr_merged: bool = True) -> TrajectoryRecord:
+def _record(
+    attempt_id: str,
+    *,
+    sealed: bool = True,
+    pr_merged: bool = True,
+    incident_free: bool = True,
+) -> TrajectoryRecord:
     return parse_trajectory_record(
         {
             "schema_version": "1.0",
@@ -58,9 +67,9 @@ def _record(attempt_id: str, *, pr_merged: bool = True) -> TrajectoryRecord:
             "policy_id": "ucb1-v1",
             "policy_params": {"exploration_c": 1.4},
             "eval_score": 0.9,
-            "sealed_eval_passed": True,
+            "sealed_eval_passed": sealed,
             "pr_merged": pr_merged,
-            "incident_free_24h": pr_merged,
+            "incident_free_24h": incident_free,
             "scrubbed": True,
             "outcome": "success",
             "created_at": "2026-12-18T12:00:00Z",
@@ -206,3 +215,78 @@ class TestAdmission(unittest.TestCase):
                 0,
                 msg=f"stdout={proc.stdout}\nstderr={proc.stderr}",
             )
+
+    def test_parse_admission_evidence_file_and_apply_admission_promotions(self) -> None:
+        t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing = tmp / "missing.jsonl"
+            self.assertEqual(parse_admission_evidence_file(missing), ())
+
+            vault_path = tmp / "vault.jsonl"
+            vault = TrajectoryVault(vault_path)
+            vault.append(_record("a-ok", sealed=False, pr_merged=False, incident_free=False))
+            vault.append(_record("a-inc", sealed=False, pr_merged=False, incident_free=False))
+
+            ev_path = tmp / "evidence.jsonl"
+            ev_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "attempt_id": "a-ok",
+                                "sealed_eval_passed": True,
+                                "pr_merged_at": "2026-12-20T12:00:00Z",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "attempt_id": "a-inc",
+                                "sealed_eval_passed": True,
+                                "pr_merged_at": "2026-12-20T12:00:00Z",
+                                "incident_reported": True,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            updates = parse_admission_evidence_file(ev_path)
+            self.assertEqual(len(updates), 2)
+
+            early = apply_admission_promotions(
+                vault,
+                updates,
+                now=t0 + timedelta(hours=1),
+            )
+            self.assertEqual(early.promoted_attempts, (AttemptId("a-ok"),))
+            self.assertEqual(early.newly_admitted, ())
+            self.assertEqual(early.rejected_attempts, (AttemptId("a-inc"),))
+            mid_rec = vault.get(AttemptId("a-ok"))
+            assert mid_rec is not None
+            self.assertTrue(mid_rec.sealed_eval_passed)
+            self.assertTrue(mid_rec.pr_merged)
+            self.assertFalse(mid_rec.incident_free_24h)
+
+            admitted = apply_admission_promotions(
+                vault,
+                updates,
+                now=t0 + timedelta(hours=24),
+            )
+            self.assertEqual(admitted.promoted_attempts, (AttemptId("a-ok"),))
+            self.assertEqual(admitted.newly_admitted, (AttemptId("a-ok"),))
+            final_rec = vault.get(AttemptId("a-ok"))
+            assert final_rec is not None
+            self.assertTrue(final_rec.passes_triple_filter())
+            inc_rec = vault.get(AttemptId("a-inc"))
+            assert inc_rec is not None
+            self.assertFalse(inc_rec.passes_triple_filter())
+
+            repeat = apply_admission_promotions(
+                vault,
+                updates,
+                now=t0 + timedelta(hours=25),
+            )
+            self.assertEqual(repeat.promoted_attempts, ())
+            self.assertEqual(repeat.newly_admitted, ())

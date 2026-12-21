@@ -6,7 +6,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from open_conductor.adapters import AdapterRegistry, BaseHarnessAdapter, create_default_registry
-from open_conductor.admission import filter_admitted_records
+from open_conductor.admission import (
+    AdmissionEvidenceUpdate,
+    apply_admission_promotions,
+    extract_admission_updates_from_factory_records,
+    filter_admitted_records,
+)
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
 from open_conductor.evolution import (
@@ -22,6 +27,7 @@ from open_conductor.factory_client import (
 )
 from open_conductor.router import NoAvailableSlotError, UCB1Router
 from open_conductor.types import (
+    AttemptId,
     ContractError,
     HarnessConfig,
     OverlayConfig,
@@ -52,6 +58,8 @@ class CycleReport:
     applied_patches: tuple[str, ...] = ()
     next_cursor: str | None = None
     unmapped_agent_records: int = 0
+    promoted_attempts: tuple[AttemptId, ...] = ()
+    newly_admitted_attempts: tuple[AttemptId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,8 +200,9 @@ def apply_route_to_factory(
     *,
     registry: AdapterRegistry | None = None,
     load_plugins: bool = False,
+    instructions: str | None = None,
 ) -> tuple[str, ...]:
-    """Patch live same-harness Factory agents to match the selected slot's model."""
+    """Patch live same-harness Factory agents to match selected slot model and instructions."""
     binding = overlay.slots.get(selected_slot)
     if binding is None or not binding.enabled or binding.model_ref.startswith("${"):
         return ()
@@ -210,13 +219,16 @@ def apply_route_to_factory(
     for agent in sorted(agents, key=lambda item: item.agent_id):
         if agent.deleted or agent.harness != harness_name:
             continue
-        if agent.model == binding.model_ref:
+        if agent.model == binding.model_ref and (
+            instructions is None or agent.instructions == instructions
+        ):
             continue
         client.patch_agent(
             agent_id=agent.agent_id,
             current_harness=agent.harness,
             target_harness=harness_name,
             model=binding.model_ref,
+            instructions=instructions,
         )
         patched.append(agent.agent_id)
     return tuple(patched)
@@ -450,6 +462,7 @@ def run_pipeline_cycle(
     next_cursor: str | None = None,
     applied_patches: tuple[str, ...] = (),
     drop_unmapped_agents: bool = False,
+    admission_updates: Sequence[AdmissionEvidenceUpdate] = (),
 ) -> CycleReport:
     """Run one end-to-end self-improvement cycle without requiring local inference."""
     effective_now = now if now is not None else datetime.now(UTC)
@@ -547,6 +560,21 @@ def run_pipeline_cycle(
             if vault.append(rec) is AppendStatus.ADDED:
                 vault_added += 1
 
+    combined_updates: tuple[AdmissionEvidenceUpdate, ...] = (
+        *admission_updates,
+        *extract_admission_updates_from_factory_records(raw_factory_records),
+    )
+    promoted_attempts: tuple[AttemptId, ...] = ()
+    newly_admitted_attempts: tuple[AttemptId, ...] = ()
+    if combined_updates:
+        promotion_report = apply_admission_promotions(
+            vault,
+            combined_updates,
+            now=effective_now,
+        )
+        promoted_attempts = promotion_report.promoted_attempts
+        newly_admitted_attempts = promotion_report.newly_admitted
+
     all_records = vault.load_all()
     admitted = filter_admitted_records(all_records)
 
@@ -598,4 +626,6 @@ def run_pipeline_cycle(
         applied_patches=applied_patches,
         next_cursor=next_cursor,
         unmapped_agent_records=unmapped_agent_records,
+        promoted_attempts=promoted_attempts,
+        newly_admitted_attempts=newly_admitted_attempts,
     )

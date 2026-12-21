@@ -1177,3 +1177,87 @@ class TestPipeline(unittest.TestCase):
             self.assertEqual(len(proposals), 1)
             self.assertEqual(proposals[0].target_part, HarnessPart.ROUTING_POLICY)
             self.assertEqual(dict(proposals[0].patch), {"exploration_c": 1.2})
+
+    def test_apply_route_to_factory_injects_instructions_idempotently(self) -> None:
+        patched_calls: list[tuple[str, dict[str, object]]] = []
+
+        class _InstrPatchHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_obj: object = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert isinstance(raw_obj, dict)
+                patched_calls.append((self.path, {str(k): v for k, v in raw_obj.items()}))
+                reply = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _InstrPatchHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            overlay = OverlayConfig(
+                schema_version="1.0",
+                overlay_id="route-instr",
+                slots=MappingProxyType(
+                    {
+                        SlotId("slot-codex"): LocalSlotBinding(
+                            endpoint_ref="cli://codex",
+                            model_ref="target-model-v2",
+                            api_key_env=None,
+                            adapter="codex-cli-v1",
+                            harness_name="codex",
+                        ),
+                    }
+                ),
+            )
+            guidance = "[Open-Conductor Compacted Guidance]\nPitfalls:\n- task: avoid timeout"
+            agents = (
+                FactoryAgentSummary(
+                    "ag_needs_instr",
+                    "codex-1",
+                    "codex",
+                    "target-model-v2",
+                    instructions=None,
+                ),
+                FactoryAgentSummary(
+                    "ag_same",
+                    "codex-2",
+                    "codex",
+                    "target-model-v2",
+                    instructions=guidance,
+                ),
+            )
+            reg = create_default_registry(discover_entry_points=False)
+            patched = apply_route_to_factory(
+                client,
+                agents,
+                overlay,
+                SlotId("slot-codex"),
+                registry=reg,
+                instructions=guidance,
+            )
+            self.assertEqual(patched, ("ag_needs_instr",))
+            self.assertEqual(
+                patched_calls,
+                [
+                    (
+                        "/api/v1/agents/ag_needs_instr",
+                        {"model": "target-model-v2", "instructions": guidance},
+                    )
+                ],
+            )
+        finally:
+            server.shutdown()
+            server.server_close()

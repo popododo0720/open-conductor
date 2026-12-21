@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -1824,3 +1825,198 @@ class TestCli(unittest.TestCase):
                 "--create-pr",
             )
             self.assertEqual(bad_pr.returncode, 2)
+
+    def test_t17_serve_auto_promotes_3x_admission_and_injects_compacted_instructions(self) -> None:
+        multi_policy = str(REPO_ROOT / "overlays" / "example" / "multi-agent.policy.example.json")
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+        now_utc = datetime.now(UTC)
+        rec_ok_ts = (now_utc - timedelta(hours=26)).isoformat().replace("+00:00", "Z")
+        rec_fail_ts = (now_utc - timedelta(hours=25, minutes=30)).isoformat().replace("+00:00", "Z")
+        merged_ts = (now_utc - timedelta(hours=25)).isoformat().replace("+00:00", "Z")
+        agent_state: dict[str, object] = {
+            "id": "ag_codex",
+            "name": "plug-codex",
+            "harness": "codex",
+            "model": "codex-target-model",
+            "instructions": None,
+        }
+        patched: list[tuple[str, dict[str, object]]] = []
+
+        class _FeedbackLoopHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/agents":
+                    body: dict[str, object] = {
+                        "agents": [dict(agent_state)],
+                        "next": "",
+                        "end": True,
+                    }
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_c",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "ready"},
+                            }
+                        ]
+                    }
+                elif parsed.path == "/api/v1/records":
+                    after_vals = parse_qs(parsed.query).get("after")
+                    after = after_vals[0] if after_vals else None
+                    if after is None:
+                        body = {
+                            "records": [
+                                {
+                                    "id": 70,
+                                    "agent": "ag_codex",
+                                    "turn": "tu_fb_ok",
+                                    "source": "adapter",
+                                    "pod_run": "pr_fb1",
+                                    "seq": 1,
+                                    "at": rec_ok_ts,
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "completed"},
+                                },
+                                {
+                                    "id": 71,
+                                    "agent": "ag_codex",
+                                    "turn": "tu_fb_fail",
+                                    "source": "adapter",
+                                    "pod_run": "pr_fb2",
+                                    "seq": 1,
+                                    "at": rec_fail_ts,
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "failed", "error": "timeout"},
+                                },
+                            ],
+                            "next": 71,
+                            "end": True,
+                        }
+                    else:
+                        body = {"records": [], "next": 71, "end": True}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_obj: object = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert isinstance(raw_obj, dict)
+                patch_dict = {str(k): v for k, v in raw_obj.items()}
+                patched.append((self.path, patch_dict))
+                if "model" in patch_dict:
+                    agent_state["model"] = patch_dict["model"]
+                if "instructions" in patch_dict:
+                    agent_state["instructions"] = patch_dict["instructions"]
+                encoded = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FeedbackLoopHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                overlay_path = tmp / "overlay.json"
+                overlay_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "overlay_id": "t17-feedback",
+                            "slots": {
+                                "slot-codex": {
+                                    "enabled": True,
+                                    "endpoint_ref": "cli://codex",
+                                    "model_ref": "codex-target-model",
+                                    "api_key_env": None,
+                                    "adapter": "codex-cli-v1",
+                                    "harness_name": "codex",
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                evidence_path = tmp / "admission.jsonl"
+                evidence_path.write_text(
+                    json.dumps(
+                        {
+                            "attempt_id": "tu_fb_ok.a1",
+                            "sealed_eval_passed": True,
+                            "pr_merged_at": merged_ts,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                vault_path = tmp / "vault.jsonl"
+                state_path = tmp / "state.json"
+                repo_dir = tmp / "repo"
+                repo_dir.mkdir()
+
+                proc = _run_cli(
+                    "serve",
+                    multi_policy,
+                    harness_cfg,
+                    str(vault_path),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    str(overlay_path),
+                    "--server-url",
+                    server_url,
+                    "--state-file",
+                    str(state_path),
+                    "--admission-evidence",
+                    str(evidence_path),
+                    "--apply-route",
+                    "--interval-seconds",
+                    "0",
+                    "--max-cycles",
+                    "2",
+                    "--fail-fast",
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                cycles = [
+                    json.loads(line)
+                    for line in proc.stdout.splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(cycles), 2)
+                self.assertEqual(cycles[0]["promoted_attempts"], ["tu_fb_ok.a1"])
+                self.assertEqual(cycles[0]["newly_admitted_attempts"], ["tu_fb_ok.a1"])
+                self.assertEqual(cycles[0]["admitted_count"], 1)
+                self.assertEqual(cycles[0]["applied_patches"], ["ag_codex"])
+                self.assertEqual(cycles[1]["promoted_attempts"], [])
+                self.assertEqual(cycles[1]["newly_admitted_attempts"], [])
+                self.assertEqual(cycles[1]["applied_patches"], [])
+                self.assertEqual(len(patched), 1)
+                patch_path, patch_body = patched[0]
+                self.assertEqual(patch_path, "/api/v1/agents/ag_codex")
+                self.assertEqual(patch_body["model"], "codex-target-model")
+                instr = patch_body["instructions"]
+                self.assertIsInstance(instr, str)
+                assert isinstance(instr, str)
+                self.assertIn("[Open-Conductor Compacted Guidance]", instr)
+                self.assertIn("Pitfalls:", instr)
+                self.assertIn("Runbook:", instr)
+        finally:
+            server.shutdown()
+            server.server_close()
