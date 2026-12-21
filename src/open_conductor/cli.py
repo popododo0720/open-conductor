@@ -19,8 +19,12 @@ from open_conductor.admission import (
     AdmissionState,
     evaluate_admission,
     filter_admitted_records,
+    parse_admission_evidence_file,
 )
-from open_conductor.compaction import run_sleep_compaction
+from open_conductor.compaction import (
+    render_compacted_instructions_summary,
+    run_sleep_compaction,
+)
 from open_conductor.contracts import (
     parse_adapter_plugin_manifest,
     parse_harness_config,
@@ -204,6 +208,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cycle_parser.add_argument("--task-key", type=str, default=None)
     cycle_parser.add_argument("--now", type=str, default=None)
     cycle_parser.add_argument("--state-file", type=Path, default=None)
+    cycle_parser.add_argument("--admission-evidence", type=Path, default=None)
     cycle_parser.add_argument("--apply-route", action="store_true")
     cycle_parser.add_argument("--limit", type=int, default=100)
     cycle_parser.add_argument("--max-pages", type=int, default=20)
@@ -243,6 +248,7 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--server-url", type=str, default=None)
     serve_parser.add_argument("--token-env", type=str, default="FACTORY_TOKEN")
     serve_parser.add_argument("--state-file", type=Path, default=None)
+    serve_parser.add_argument("--admission-evidence", type=Path, default=None)
     serve_parser.add_argument("--apply-route", action="store_true")
     serve_parser.add_argument("--slot-id", type=str, default=None)
     serve_parser.add_argument("--task-key", type=str, default=None)
@@ -764,6 +770,7 @@ def _execute_single_cycle(
     now_dt: datetime,
     *,
     state_file: Path | None = None,
+    admission_evidence_path: Path | None = None,
     apply_route: bool = False,
     limit: int = 100,
     max_pages: int = 20,
@@ -847,6 +854,11 @@ def _execute_single_cycle(
             raise ContractError("--task-key must be non-empty")
         ingest_task = TaskKey(task_key)
 
+    admission_updates = (
+        parse_admission_evidence_file(admission_evidence_path)
+        if admission_evidence_path is not None
+        else ()
+    )
     has_live_overlay = overlay is not None and live_client is not None
     report = run_pipeline_cycle(
         policy,
@@ -864,6 +876,7 @@ def _execute_single_cycle(
         now=now_dt,
         next_cursor=next_cursor,
         drop_unmapped_agents=has_live_overlay,
+        admission_updates=admission_updates,
     )
     applied_patches: tuple[str, ...] = ()
     if (
@@ -872,6 +885,7 @@ def _execute_single_cycle(
         and overlay is not None
         and report.route_reason != "all-slots-circuit-open"
     ):
+        compacted_instructions = render_compacted_instructions_summary(repo_root, harness_config)
         applied_patches = apply_route_to_factory(
             live_client,
             agents,
@@ -879,6 +893,7 @@ def _execute_single_cycle(
             report.selected_slot,
             registry=registry,
             load_plugins=allow_plugin_refs,
+            instructions=compacted_instructions,
         )
     if state_store is not None:
         state_store.advance(
@@ -901,6 +916,8 @@ def _execute_single_cycle(
         "applied_patches": list(applied_patches),
         "next_cursor": report.next_cursor,
         "unmapped_agent_records": report.unmapped_agent_records,
+        "promoted_attempts": [str(aid) for aid in report.promoted_attempts],
+        "newly_admitted_attempts": [str(aid) for aid in report.newly_admitted_attempts],
         "compaction_files_written": list(report.compaction_files_written),
         "replay_samples": report.replay_samples,
         "evolution_proposals": report.evolution_proposals,
@@ -927,6 +944,7 @@ def _handle_run_cycle(
     plugin_dir: Path | None = None,
     include_optional: bool = False,
     allow_plugin_refs: bool = False,
+    admission_evidence_path: Path | None = None,
 ) -> int:
     try:
         now_dt = _parse_rfc3339_now(raw_now)
@@ -943,6 +961,7 @@ def _handle_run_cycle(
             task_key,
             now_dt,
             state_file=state_file,
+            admission_evidence_path=admission_evidence_path,
             apply_route=apply_route,
             limit=limit,
             max_pages=max_pages,
@@ -1164,6 +1183,7 @@ def _handle_serve(
     interval_seconds: float,
     max_cycles: int,
     fail_fast: bool,
+    admission_evidence_path: Path | None = None,
 ) -> int:
     resolved_url = server_url if server_url is not None else os.environ.get("FACTORY_SERVER_URL")
     if not resolved_url:
@@ -1207,6 +1227,7 @@ def _handle_serve(
                     task_key,
                     datetime.now(UTC),
                     state_file=state_file,
+                    admission_evidence_path=admission_evidence_path,
                     apply_route=apply_route,
                     limit=limit,
                     max_pages=max_pages,
@@ -1455,6 +1476,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         c_plugin_dir: Path | None = args.plugin_dir
         c_include: bool = args.include_optional
         c_allow_refs: bool = args.allow_plugin_refs
+        c_admission: Path | None = args.admission_evidence
         return _handle_run_cycle(
             c_policy,
             c_harness,
@@ -1474,6 +1496,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             c_plugin_dir,
             c_include,
             c_allow_refs,
+            c_admission,
         )
     if args.command == "promote-vault":
         p_vault: Path = args.vault_path
@@ -1517,6 +1540,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         s_interval: float = args.interval_seconds
         s_max_cycles: int = args.max_cycles
         s_fail_fast: bool = args.fail_fast
+        s_admission: Path | None = args.admission_evidence
         return _handle_serve(
             s_policy,
             s_harness,
@@ -1537,6 +1561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             s_interval,
             s_max_cycles,
             s_fail_fast,
+            s_admission,
         )
     if args.command == "adapters":
         subcmd: str | None = args.adapters_command

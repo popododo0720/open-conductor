@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from open_conductor.contracts import write_text_atomic
+from open_conductor.contracts import validate_public_hygiene, write_text_atomic
 from open_conductor.scrubber import scrub_text
 from open_conductor.types import (
     AttemptId,
@@ -17,6 +17,8 @@ from open_conductor.types import (
     Outcome,
     TrajectoryRecord,
 )
+
+DEFAULT_INSTRUCTIONS_MAX_BYTES = 4096
 
 _ENTRY_HEADER_RE = re.compile(r"^## \[([A-Za-z0-9_-]+)\] (.+)$")
 
@@ -305,3 +307,77 @@ def run_sleep_compaction(
         touched_parts=tuple(touched),
         files_written=tuple(written),
     )
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def render_compacted_instructions_summary(
+    repo_root: Path,
+    config: HarnessConfig,
+    *,
+    max_bytes: int = DEFAULT_INSTRUCTIONS_MAX_BYTES,
+    max_entries_per_section: int = 8,
+) -> str | None:
+    """Render a bounded, scrubbed, deterministic instruction summary from PITFALLS and RUNBOOK."""
+    if isinstance(max_bytes, bool) or max_bytes < 1 or max_bytes > 32768:
+        raise ContractError("max_bytes: must be an integer in [1, 32768]")
+    if isinstance(max_entries_per_section, bool) or max_entries_per_section < 1:
+        raise ContractError("max_entries_per_section: must be an integer >= 1")
+
+    resolved_root = repo_root.resolve()
+    pitfalls_path = _resolve_repo_relative(resolved_root, config.compaction.pitfalls_file)
+    runbook_path = _resolve_repo_relative(resolved_root, config.compaction.runbook_file)
+
+    pitfalls = (
+        parse_knowledge_markdown(pitfalls_path.read_text(encoding="utf-8"))
+        if pitfalls_path.exists()
+        else ()
+    )
+    runbook = (
+        parse_knowledge_markdown(runbook_path.read_text(encoding="utf-8"))
+        if runbook_path.exists()
+        else ()
+    )
+    if not pitfalls and not runbook:
+        return None
+
+    ordered_pitfalls = sorted(
+        pitfalls, key=lambda item: (-item.last_seen.timestamp(), item.entry_id)
+    )[:max_entries_per_section]
+    ordered_runbook = sorted(
+        runbook, key=lambda item: (-item.last_seen.timestamp(), item.entry_id)
+    )[:max_entries_per_section]
+
+    lines: list[str] = ["[Open-Conductor Compacted Guidance]"]
+    if ordered_pitfalls:
+        lines.append("Pitfalls:")
+        for entry in ordered_pitfalls:
+            lines.append(f"- {_single_line(entry.title)}: {_single_line(entry.guidance)}")
+    if ordered_runbook:
+        lines.append("Runbook:")
+        for entry in ordered_runbook:
+            lines.append(f"- {_single_line(entry.title)}: {_single_line(entry.guidance)}")
+
+    scrubbed_lines: list[str] = []
+    for line in lines:
+        cleaned, _ = scrub_text(line.replace("\x00", ""), field="compaction.instructions")
+        scrubbed_lines.append(cleaned)
+
+    kept: list[str] = []
+    for line in scrubbed_lines:
+        candidate = "\n".join((*kept, line))
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            kept.append(line)
+        else:
+            break
+
+    rendered = "\n".join(kept) if kept else _truncate_utf8_bytes(scrubbed_lines[0], max_bytes)
+    if not rendered.strip():
+        return None
+    validate_public_hygiene({"instructions": rendered}, field="compaction.instructions")
+    return rendered
