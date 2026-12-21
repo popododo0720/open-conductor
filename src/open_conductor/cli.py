@@ -38,7 +38,12 @@ from open_conductor.contracts import (
     write_text_atomic,
 )
 from open_conductor.evolution import (
+    EvolutionApplyResult,
+    EvolutionPrResult,
     HarnessProposal,
+    apply_evolution_plan,
+    build_tunable_policy_params,
+    create_evolution_pr,
     dream_rsi_offline_replay,
     propose_harness_mutations,
     run_weekly_evolution,
@@ -66,6 +71,7 @@ from open_conductor.types import (
     AttemptId,
     ContractError,
     PolicyId,
+    PolicyParamValue,
     SlotId,
     TaskKey,
 )
@@ -156,6 +162,9 @@ def _build_parser() -> argparse.ArgumentParser:
     factory_parser.add_argument("--slot-id", required=True)
     factory_parser.add_argument("--policy-id", required=True)
     factory_parser.add_argument("--task-key", required=True)
+    factory_parser.add_argument("--policy", type=Path, default=None)
+    factory_parser.add_argument("--harness-config", type=Path, default=None)
+    factory_parser.add_argument("--repo-root", type=Path, default=None)
     factory_parser.add_argument("--output", type=Path, default=None)
 
     sync_parser = subparsers.add_parser(
@@ -177,6 +186,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--max-pages", type=int, default=20)
     sync_parser.add_argument("--after", type=str, default=None)
     sync_parser.add_argument("--state-file", type=Path, default=None)
+    sync_parser.add_argument("--policy", type=Path, default=None)
+    sync_parser.add_argument("--harness-config", type=Path, default=None)
+    sync_parser.add_argument("--repo-root", type=Path, default=None)
     sync_parser.add_argument("--output", type=Path, default=None)
 
     verify_parser = subparsers.add_parser(
@@ -235,6 +247,12 @@ def _build_parser() -> argparse.ArgumentParser:
     evolve_parser.add_argument("harness_config_path", type=Path)
     evolve_parser.add_argument("vault_path", type=Path)
     evolve_parser.add_argument("--probes", type=Path, required=True)
+    evolve_parser.add_argument("--repo-root", type=Path, default=None)
+    evolve_parser.add_argument("--router-policy", type=Path, default=None)
+    evolve_parser.add_argument("--apply", action="store_true")
+    evolve_parser.add_argument("--dry-run", action="store_true")
+    evolve_parser.add_argument("--create-pr", action="store_true")
+    evolve_parser.add_argument("--base-branch", type=str, default="main")
 
     serve_parser = subparsers.add_parser(
         "serve",
@@ -528,18 +546,51 @@ def _handle_replay_evolution(vault_path: Path) -> int:
     return 0
 
 
+def _load_optional_tunable_policy_params(
+    policy_path: Path | None,
+    harness_config_path: Path | None,
+    repo_root: Path | None,
+) -> dict[str, PolicyParamValue] | None:
+    if policy_path is None and harness_config_path is None and repo_root is None:
+        return None
+    if (harness_config_path is None) != (repo_root is None):
+        raise ContractError("--harness-config and --repo-root must be provided together")
+    policy = (
+        parse_router_policy(parse_json_file(policy_path))
+        if policy_path is not None
+        else None
+    )
+    harness_config = (
+        parse_harness_config(parse_json_file(harness_config_path))
+        if harness_config_path is not None
+        else None
+    )
+    return build_tunable_policy_params(
+        policy,
+        harness_config=harness_config,
+        repo_root=repo_root,
+    )
+
+
 def _handle_factory_import(
     records_path: Path,
     slot_id: str,
     policy_id: str,
     task_key: str,
     output: Path | None,
+    policy_path: Path | None = None,
+    harness_config_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> int:
     try:
         raw_records = _read_ndjson_records(records_path)
         if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
             raise ContractError("slot_id, policy_id, and task_key must be non-empty")
-
+        tunable_params = _load_optional_tunable_policy_params(
+            policy_path,
+            harness_config_path,
+            repo_root,
+        )
         existing_records = (
             TrajectoryVault(output).load_all()
             if output is not None and output.exists()
@@ -551,6 +602,7 @@ def _handle_factory_import(
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
             existing_records=existing_records,
+            policy_params=tunable_params,
         )
         _write_converted_records(result, output)
     except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -583,6 +635,9 @@ def _handle_factory_sync(
     agent: str | None = None,
     raw_types: str | None = None,
     state_file: Path | None = None,
+    policy_path: Path | None = None,
+    harness_config_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> int:
     try:
         resolved_url = (
@@ -657,6 +712,11 @@ def _handle_factory_sync(
                 registry=registry,
                 load_plugins=allow_plugin_refs,
             )
+        tunable_params = _load_optional_tunable_policy_params(
+            policy_path,
+            harness_config_path,
+            repo_root,
+        )
         existing_records = (
             TrajectoryVault(output).load_all()
             if output is not None and output.exists()
@@ -670,6 +730,7 @@ def _handle_factory_sync(
             agent_slot_map=resolved_agent_slot_map,
             existing_records=existing_records,
             drop_unmapped_agents=overlay is not None,
+            policy_params=tunable_params,
         )
         _write_converted_records(result, output, next_cursor=batch.next_after)
         if state_store is not None:
@@ -1069,8 +1130,23 @@ def _handle_evolve_weekly(
     harness_config_path: Path,
     vault_path: Path,
     probes_path: Path,
+    *,
+    repo_root: Path | None = None,
+    router_policy_path: Path | None = None,
+    apply_patches: bool = False,
+    dry_run: bool = False,
+    create_pr: bool = False,
+    base_branch: str = "main",
 ) -> int:
     try:
+        if apply_patches and dry_run:
+            raise ContractError("cannot combine --apply and --dry-run")
+        if create_pr and not (apply_patches or dry_run):
+            raise ContractError("--create-pr requires --apply or --dry-run")
+        if (apply_patches or dry_run or create_pr) and repo_root is None:
+            raise ContractError(
+                "--repo-root is required when using --apply, --dry-run, or --create-pr"
+            )
         config = parse_harness_config(parse_json_file(harness_config_path))
         records = TrajectoryVault(vault_path).load_all()
         probes_raw = parse_json_file(probes_path)
@@ -1134,11 +1210,29 @@ def _handle_evolve_weekly(
             baseline_golden=base_golden,
             baseline_holdout=base_holdout,
         )
+        apply_result: EvolutionApplyResult | None = None
+        pr_result: EvolutionPrResult | None = None
+        if apply_patches or dry_run:
+            assert repo_root is not None
+            apply_result = apply_evolution_plan(
+                plan,
+                config,
+                repo_root,
+                router_policy_path=router_policy_path,
+                dry_run=dry_run,
+            )
+            if create_pr:
+                pr_result = create_evolution_pr(
+                    apply_result,
+                    repo_root,
+                    base_branch=base_branch,
+                    dry_run=dry_run,
+                )
     except (ContractError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    payload = {
+    payload: dict[str, object] = {
         "accepted_proposals": [prop.proposal_id for prop in plan.accepted_proposals],
         "rejected_proposals": [prop.proposal_id for prop in plan.rejected_proposals],
         "touched_parts": [part.value for part in plan.touched_parts],
@@ -1159,6 +1253,38 @@ def _handle_evolve_weekly(
             for out in plan.probe_outcomes
         ],
     }
+    if apply_result is not None:
+        payload["apply"] = {
+            "dry_run": apply_result.dry_run,
+            "plan_digest": apply_result.plan_digest,
+            "files_written": list(apply_result.files_written),
+            "changes": [
+                {
+                    "part": change.part.value,
+                    "relative_path": change.relative_path,
+                    "before_sha256": change.before_sha256,
+                    "after_sha256": change.after_sha256,
+                    "changed": change.changed,
+                    "applied_keys": list(change.applied_keys),
+                }
+                for change in apply_result.changes
+            ],
+            "branch_name": apply_result.branch_name,
+            "commit_title": apply_result.commit_title,
+            "pr_title": apply_result.pr_title,
+        }
+    if pr_result is not None:
+        payload["pr"] = {
+            "dry_run": pr_result.dry_run,
+            "executed": pr_result.executed,
+            "branch_name": pr_result.branch_name,
+            "base_branch": pr_result.base_branch,
+            "commit_title": pr_result.commit_title,
+            "pr_title": pr_result.pr_title,
+            "pr_body": pr_result.pr_body,
+            "commands": [list(cmd) for cmd in pr_result.commands],
+            "pr_url": pr_result.pr_url,
+        }
     print(json.dumps(payload))
     return 0
 
@@ -1402,7 +1528,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy_arg: str = args.policy_id
         task_arg: str = args.task_key
         out_vault: Path | None = args.output
-        return _handle_factory_import(rec_path, slot_arg, policy_arg, task_arg, out_vault)
+        imp_policy: Path | None = args.policy
+        imp_harness: Path | None = args.harness_config
+        imp_repo_root: Path | None = args.repo_root
+        return _handle_factory_import(
+            rec_path,
+            slot_arg,
+            policy_arg,
+            task_arg,
+            out_vault,
+            imp_policy,
+            imp_harness,
+            imp_repo_root,
+        )
     if args.command == "factory-sync":
         sync_url: str | None = args.server_url
         sync_token_env: str = args.token_env
@@ -1420,6 +1558,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         sync_agent: str | None = args.agent
         sync_types: str | None = args.types
         sync_state_file: Path | None = args.state_file
+        sync_policy_path: Path | None = args.policy
+        sync_harness_path: Path | None = args.harness_config
+        sync_repo_root: Path | None = args.repo_root
         return _handle_factory_sync(
             sync_url,
             sync_token_env,
@@ -1437,6 +1578,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             sync_agent,
             sync_types,
             sync_state_file,
+            sync_policy_path,
+            sync_harness_path,
+            sync_repo_root,
         )
     if args.command == "factory-verify":
         v_overlay: Path = args.overlay_path
@@ -1519,7 +1663,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         ew_harness: Path = args.harness_config_path
         ew_vault: Path = args.vault_path
         ew_probes: Path = args.probes
-        return _handle_evolve_weekly(ew_harness, ew_vault, ew_probes)
+        ew_repo_root: Path | None = args.repo_root
+        ew_router_policy: Path | None = args.router_policy
+        ew_apply: bool = args.apply
+        ew_dry_run: bool = args.dry_run
+        ew_create_pr: bool = args.create_pr
+        ew_base_branch: str = args.base_branch
+        return _handle_evolve_weekly(
+            ew_harness,
+            ew_vault,
+            ew_probes,
+            repo_root=ew_repo_root,
+            router_policy_path=ew_router_policy,
+            apply_patches=ew_apply,
+            dry_run=ew_dry_run,
+            create_pr=ew_create_pr,
+            base_branch=ew_base_branch,
+        )
     if args.command == "serve":
         s_policy: Path = args.policy_path
         s_harness: Path = args.harness_config_path

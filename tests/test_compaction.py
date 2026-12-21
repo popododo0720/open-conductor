@@ -177,6 +177,40 @@ class TestCompaction(unittest.TestCase):
             with self.assertRaises(ContractError):
                 run_sleep_compaction(root, _harness_config(), (), now=now)
 
+    def test_compaction_preserves_evolution_block_in_pitfalls_and_runbook(self) -> None:
+        now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+        cfg = _harness_config()
+        evo_block = "\n".join(
+            [
+                "<!-- open-conductor:evolution:start -->",
+                "### Open-Conductor Evolved Parameters (pitfalls)",
+                "",
+                "```json",
+                '{\n  "limit": 25\n}',
+                "```",
+                "<!-- open-conductor:evolution:end -->",
+            ]
+        )
+        failed_rec = _record(
+            "att-fail",
+            task_key="repo/comp-evo",
+            outcome="failure",
+            created_at=now,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "PITFALLS.md").write_text(f"# Pitfalls\n\n{evo_block}\n", encoding="utf-8")
+
+            first = run_sleep_compaction(root, cfg, (failed_rec,), now=now)
+            self.assertEqual(first.pitfalls_entries, 1)
+            content = (root / "PITFALLS.md").read_text(encoding="utf-8")
+            self.assertIn("<!-- open-conductor:evolution:start -->", content)
+            self.assertIn('"limit": 25', content)
+            self.assertEqual(len(parse_knowledge_markdown(content)), 1)
+
+            second = run_sleep_compaction(root, cfg, (failed_rec,), now=now)
+            self.assertEqual(second.files_written, ())
+
     def test_render_compacted_instructions_summary_bounded_and_deterministic(self) -> None:
         now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
         cfg = _harness_config(prune_after_days=30)

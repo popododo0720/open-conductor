@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from open_conductor.adapters import create_default_registry
+from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
 from open_conductor.factory_client import (
     FactoryAgentSummary,
     FactoryApiClient,
@@ -1116,6 +1117,66 @@ class TestPipeline(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_run_pipeline_cycle_records_tunable_policy_params_on_vault_trajectories(self) -> None:
+        raw_records: list[dict[str, object]] = [
+            {
+                "id": 70,
+                "agent": "ag_01",
+                "turn": "tu_evo_1",
+                "source": "adapter",
+                "pod_run": "pr_e1",
+                "seq": 1,
+                "at": "2026-12-20T12:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "limited", "retry_after_s": 30},
+            },
+            {
+                "id": 71,
+                "agent": "ag_01",
+                "turn": "tu_evo_1",
+                "source": "adapter",
+                "pod_run": "pr_e2",
+                "seq": 1,
+                "at": "2026-12-20T12:01:00Z",
+                "type": "turn_end",
+                "payload": {
+                    "outcome": "completed",
+                    "policy_params": {"exploration_c": 1.2},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            (root / "AGENTS.md").write_text("# Agents\nConcise rules.\n", encoding="utf-8")
+            vault_path = Path(tmpdir) / "vault.jsonl"
+
+            report = run_pipeline_cycle(
+                _router_policy(),
+                _harness_config(),
+                vault_path,
+                root,
+                overlay=_remote_only_overlay(),
+                raw_factory_records=raw_records,
+                now=datetime(2026, 12, 20, 12, 5, 0, tzinfo=UTC),
+            )
+            self.assertEqual(report.replay_samples, 1)
+            self.assertEqual(report.evolution_proposals, 1)
+
+            stored = TrajectoryVault(vault_path).load_all()
+            self.assertEqual(len(stored), 2)
+            self.assertEqual(stored[0].policy_params["exploration_c"], 1.414)
+            self.assertEqual(stored[1].policy_params["exploration_c"], 1.2)
+            self.assertIn("harness_revision", stored[1].policy_params)
+            self.assertIn("prompt_revision", stored[1].policy_params)
+            self.assertNotEqual(stored[1].policy_params["prompt_revision"], "missing")
+
+            samples = dream_rsi_offline_replay(stored)
+            proposals = propose_harness_mutations(samples)
+            self.assertEqual(len(proposals), 1)
+            self.assertEqual(proposals[0].target_part, HarnessPart.ROUTING_POLICY)
+            self.assertEqual(dict(proposals[0].patch), {"exploration_c": 1.2})
 
     def test_apply_route_to_factory_injects_instructions_idempotently(self) -> None:
         patched_calls: list[tuple[str, dict[str, object]]] = []

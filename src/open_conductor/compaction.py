@@ -21,6 +21,8 @@ from open_conductor.types import (
 DEFAULT_INSTRUCTIONS_MAX_BYTES = 4096
 
 _ENTRY_HEADER_RE = re.compile(r"^## \[([A-Za-z0-9_-]+)\] (.+)$")
+_EVOLUTION_BLOCK_START = "<!-- open-conductor:evolution:start -->"
+_EVOLUTION_BLOCK_END = "<!-- open-conductor:evolution:end -->"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +90,25 @@ def render_knowledge_markdown(entries: Sequence[KnowledgeEntry], *, heading: str
     return "\n".join(lines)
 
 
+def _extract_evolution_block(text: str) -> str | None:
+    start_count = text.count(_EVOLUTION_BLOCK_START)
+    end_count = text.count(_EVOLUTION_BLOCK_END)
+    if start_count != 1 or end_count != 1:
+        return None
+    start_idx = text.find(_EVOLUTION_BLOCK_START)
+    end_idx = text.find(_EVOLUTION_BLOCK_END)
+    if end_idx <= start_idx:
+        return None
+    return text[start_idx : end_idx + len(_EVOLUTION_BLOCK_END)]
+
+
 def parse_knowledge_markdown(text: str) -> tuple[KnowledgeEntry, ...]:
     """Parse structured Markdown entries emitted by render_knowledge_markdown."""
     entries: list[KnowledgeEntry] = []
     cur_id: str | None = None
     cur_title: str | None = None
     fields: dict[str, str] = {}
+    in_evolution_block = False
 
     def _flush() -> None:
         if cur_id is None or cur_title is None:
@@ -125,6 +140,17 @@ def parse_knowledge_markdown(text: str) -> tuple[KnowledgeEntry, ...]:
 
     for line in text.splitlines():
         stripped = line.strip()
+        if stripped == _EVOLUTION_BLOCK_START:
+            _flush()
+            cur_id = None
+            cur_title = None
+            fields = {}
+            in_evolution_block = True
+            continue
+        if in_evolution_block:
+            if stripped == _EVOLUTION_BLOCK_END:
+                in_evolution_block = False
+            continue
         if not stripped or stripped.startswith("# "):
             continue
         header_match = _ENTRY_HEADER_RE.fullmatch(stripped)
@@ -294,8 +320,13 @@ def run_sleep_compaction(
     written: list[str] = []
     for part, target_path, rel_label, rendered in targets:
         current = target_path.read_text(encoding="utf-8") if target_path.exists() else None
-        if current != rendered:
-            write_text_atomic(target_path, rendered)
+        rendered_out = rendered
+        if current is not None:
+            evo_block = _extract_evolution_block(current)
+            if evo_block is not None:
+                rendered_out = f"{rendered.rstrip()}\n\n{evo_block}\n"
+        if current != rendered_out:
+            write_text_atomic(target_path, rendered_out)
             touched.append(part)
             written.append(rel_label)
 

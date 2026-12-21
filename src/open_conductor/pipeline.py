@@ -14,7 +14,11 @@ from open_conductor.admission import (
 )
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
-from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
+from open_conductor.evolution import (
+    build_tunable_policy_params,
+    dream_rsi_offline_replay,
+    propose_harness_mutations,
+)
 from open_conductor.factory_adapter import convert_factory_records
 from open_conductor.factory_client import (
     FactoryAgentSummary,
@@ -495,6 +499,11 @@ def run_pipeline_cycle(
             ingest_policy_id if ingest_policy_id is not None else active_policy.policy_id
         )
         target_task = ingest_task_key if ingest_task_key is not None else TaskKey("factory/sync")
+        tunable_params = build_tunable_policy_params(
+            active_policy,
+            harness_config=harness_config,
+            repo_root=repo_root,
+        )
         if agent_slot_map is not None:
             converted = convert_factory_records(
                 raw_factory_records,
@@ -504,6 +513,7 @@ def run_pipeline_cycle(
                 agent_slot_map=agent_slot_map,
                 existing_records=existing_records,
                 drop_unmapped_agents=drop_unmapped_agents,
+                policy_params=tunable_params,
             )
         elif (
             overlay is not None
@@ -526,6 +536,7 @@ def run_pipeline_cycle(
                     policy_id=target_policy,
                     task_key=target_task,
                     existing_records=existing_records,
+                    policy_params=tunable_params,
                 )
             else:
                 converted = adapter.normalize_records(
@@ -541,6 +552,7 @@ def run_pipeline_cycle(
                 policy_id=target_policy,
                 task_key=target_task,
                 existing_records=existing_records,
+                policy_params=tunable_params,
             )
         imported_records = len(converted.records)
         unmapped_agent_records = converted.unmapped_agent_records

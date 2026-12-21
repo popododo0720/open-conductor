@@ -19,6 +19,7 @@ from open_conductor.types import (
     ContractError,
     LocalSlotBinding,
     PolicyId,
+    PolicyParamValue,
     SlotId,
     TaskKey,
     TrajectoryRecord,
@@ -275,6 +276,7 @@ class BaseHarnessAdapter:
         policy_id: PolicyId,
         task_key: TaskKey,
         existing_records: Sequence[TrajectoryRecord] = (),
+        policy_params: Mapping[str, PolicyParamValue] | None = None,
     ) -> FactoryConversionResult:
         return convert_factory_records(
             raw_records,
@@ -282,6 +284,7 @@ class BaseHarnessAdapter:
             policy_id=policy_id,
             task_key=task_key,
             existing_records=existing_records,
+            policy_params=policy_params,
         )
 
     def build_agent_patch(

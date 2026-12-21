@@ -668,3 +668,67 @@ class TestFactoryAdapter(unittest.TestCase):
         self.assertEqual(len(fallback.records), 2)
         self.assertEqual(fallback.records[1].slot_id, SlotId("slot-fallback"))
         self.assertEqual(fallback.unmapped_agent_records, 0)
+
+    def test_convert_factory_records_records_tunable_and_payload_policy_params(self) -> None:
+        raw_records: list[dict[str, object]] = [
+            {
+                "id": 40,
+                "agent": "ag_codex",
+                "turn": "tu_tunable",
+                "source": "adapter",
+                "pod_run": "pr_t1",
+                "seq": 1,
+                "at": "2026-12-20T12:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "failed", "error": "compile"},
+            },
+            {
+                "id": 41,
+                "agent": "ag_codex",
+                "turn": "tu_tunable",
+                "source": "adapter",
+                "pod_run": "pr_t2",
+                "seq": 1,
+                "at": "2026-12-20T12:01:00Z",
+                "type": "turn_end",
+                "payload": {
+                    "outcome": "completed",
+                    "policy_params": {
+                        "exploration_c": 1.1,
+                        "part_instructions_concise": True,
+                        "factory_record_id": "spoofed",
+                    },
+                },
+            },
+        ]
+        result = convert_factory_records(
+            raw_records,
+            slot_id=SlotId("slot-codex"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/tunable"),
+            policy_params={
+                "exploration_c": 1.414,
+                "harness_revision": "rev012345678",
+                "prompt_revision": "prm012345678",
+            },
+        )
+        self.assertEqual(len(result.records), 2)
+        first, second = result.records
+        self.assertEqual(first.policy_params["exploration_c"], 1.414)
+        self.assertEqual(first.policy_params["harness_revision"], "rev012345678")
+        self.assertEqual(first.policy_params["prompt_revision"], "prm012345678")
+        self.assertEqual(first.policy_params["factory_record_id"], "40")
+
+        self.assertEqual(second.policy_params["exploration_c"], 1.1)
+        self.assertEqual(second.policy_params["part_instructions_concise"], True)
+        self.assertEqual(second.policy_params["harness_revision"], "rev012345678")
+        self.assertEqual(second.policy_params["factory_record_id"], "41")
+
+        with self.assertRaises(ContractError):
+            convert_factory_records(
+                raw_records,
+                slot_id=SlotId("slot-codex"),
+                policy_id=PolicyId("ucb1-v1"),
+                task_key=TaskKey("factory/tunable"),
+                policy_params={"exploration_c": float("nan")},
+            )
