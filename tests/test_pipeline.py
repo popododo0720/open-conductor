@@ -10,6 +10,11 @@ from pathlib import Path
 from types import MappingProxyType
 
 from open_conductor.adapters import create_default_registry
+from open_conductor.compaction import (
+    GUIDANCE_BLOCK_END,
+    GUIDANCE_BLOCK_START,
+    merge_compacted_instructions,
+)
 from open_conductor.evolution import dream_rsi_offline_replay, propose_harness_mutations
 from open_conductor.factory_client import (
     FactoryAgentSummary,
@@ -1222,7 +1227,15 @@ class TestPipeline(unittest.TestCase):
                     }
                 ),
             )
-            guidance = "[Open-Conductor Compacted Guidance]\nPitfalls:\n- task: avoid timeout"
+            guidance_v1 = "[Open-Conductor Compacted Guidance]\nPitfalls:\n- task: avoid timeout"
+            guidance_v2 = "[Open-Conductor Compacted Guidance]\nRunbook:\n- task: run check.sh"
+            base_role = "You are a Go specialist."
+            expected_none = merge_compacted_instructions(None, guidance_v1)
+            expected_base = merge_compacted_instructions(base_role, guidance_v1)
+            expected_base_v2 = merge_compacted_instructions(expected_base, guidance_v2)
+            assert expected_none is not None
+            assert expected_base is not None
+            assert expected_base_v2 is not None
             agents = (
                 FactoryAgentSummary(
                     "ag_needs_instr",
@@ -1232,11 +1245,18 @@ class TestPipeline(unittest.TestCase):
                     instructions=None,
                 ),
                 FactoryAgentSummary(
-                    "ag_same",
+                    "ag_with_base",
                     "codex-2",
                     "codex",
                     "target-model-v2",
-                    instructions=guidance,
+                    instructions=base_role,
+                ),
+                FactoryAgentSummary(
+                    "ag_same",
+                    "codex-3",
+                    "codex",
+                    "target-model-v2",
+                    instructions=expected_base,
                 ),
             )
             reg = create_default_registry(discover_entry_points=False)
@@ -1246,18 +1266,56 @@ class TestPipeline(unittest.TestCase):
                 overlay,
                 SlotId("slot-codex"),
                 registry=reg,
-                instructions=guidance,
+                instructions=guidance_v1,
             )
-            self.assertEqual(patched, ("ag_needs_instr",))
+            self.assertEqual(patched, ("ag_needs_instr", "ag_with_base"))
             self.assertEqual(
                 patched_calls,
                 [
                     (
                         "/api/v1/agents/ag_needs_instr",
-                        {"model": "target-model-v2", "instructions": guidance},
+                        {"model": "target-model-v2", "instructions": expected_none},
+                    ),
+                    (
+                        "/api/v1/agents/ag_with_base",
+                        {"model": "target-model-v2", "instructions": expected_base},
+                    ),
+                ],
+            )
+            self.assertTrue(expected_base.startswith(f"{base_role}\n\n{GUIDANCE_BLOCK_START}\n"))
+            self.assertTrue(expected_base.endswith(f"\n{GUIDANCE_BLOCK_END}"))
+
+            patched_calls.clear()
+            updated_agents = (
+                FactoryAgentSummary(
+                    "ag_with_base",
+                    "codex-2",
+                    "codex",
+                    "target-model-v2",
+                    instructions=expected_base,
+                ),
+            )
+            patched_v2 = apply_route_to_factory(
+                client,
+                updated_agents,
+                overlay,
+                SlotId("slot-codex"),
+                registry=reg,
+                instructions=guidance_v2,
+            )
+            self.assertEqual(patched_v2, ("ag_with_base",))
+            self.assertEqual(
+                patched_calls,
+                [
+                    (
+                        "/api/v1/agents/ag_with_base",
+                        {"model": "target-model-v2", "instructions": expected_base_v2},
                     )
                 ],
             )
+            self.assertTrue(expected_base_v2.startswith(f"{base_role}\n\n{GUIDANCE_BLOCK_START}\n"))
+            self.assertNotIn("avoid timeout", expected_base_v2)
+            self.assertIn("run check.sh", expected_base_v2)
         finally:
             server.shutdown()
             server.server_close()

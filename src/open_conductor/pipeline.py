@@ -12,7 +12,7 @@ from open_conductor.admission import (
     extract_admission_updates_from_factory_records,
     filter_admitted_records,
 )
-from open_conductor.compaction import run_sleep_compaction
+from open_conductor.compaction import merge_compacted_instructions, run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
 from open_conductor.evolution import (
     build_tunable_policy_params,
@@ -219,16 +219,24 @@ def apply_route_to_factory(
     for agent in sorted(agents, key=lambda item: item.agent_id):
         if agent.deleted or agent.harness != harness_name:
             continue
-        if agent.model == binding.model_ref and (
-            instructions is None or agent.instructions == instructions
-        ):
+        merged_instructions = (
+            merge_compacted_instructions(agent.instructions, instructions)
+            if instructions is not None
+            else None
+        )
+        instructions_to_send = (
+            merged_instructions
+            if merged_instructions is not None and merged_instructions != agent.instructions
+            else None
+        )
+        if agent.model == binding.model_ref and instructions_to_send is None:
             continue
         client.patch_agent(
             agent_id=agent.agent_id,
             current_harness=agent.harness,
             target_harness=harness_name,
             model=binding.model_ref,
-            instructions=instructions,
+            instructions=instructions_to_send,
         )
         patched.append(agent.agent_id)
     return tuple(patched)

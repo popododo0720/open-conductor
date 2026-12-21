@@ -19,6 +19,10 @@ from open_conductor.types import (
 )
 
 DEFAULT_INSTRUCTIONS_MAX_BYTES = 4096
+DEFAULT_MERGED_INSTRUCTIONS_MAX_BYTES = 32768
+GUIDANCE_BLOCK_START = "<!-- open-conductor:guidance:start -->"
+GUIDANCE_BLOCK_END = "<!-- open-conductor:guidance:end -->"
+_GUIDANCE_HEADER = "[Open-Conductor Compacted Guidance]"
 
 _ENTRY_HEADER_RE = re.compile(r"^## \[([A-Za-z0-9_-]+)\] (.+)$")
 _EVOLUTION_BLOCK_START = "<!-- open-conductor:evolution:start -->"
@@ -384,7 +388,7 @@ def render_compacted_instructions_summary(
         runbook, key=lambda item: (-item.last_seen.timestamp(), item.entry_id)
     )[:max_entries_per_section]
 
-    lines: list[str] = ["[Open-Conductor Compacted Guidance]"]
+    lines: list[str] = [_GUIDANCE_HEADER]
     if ordered_pitfalls:
         lines.append("Pitfalls:")
         for entry in ordered_pitfalls:
@@ -412,3 +416,88 @@ def render_compacted_instructions_summary(
         return None
     validate_public_hygiene({"instructions": rendered}, field="compaction.instructions")
     return rendered
+
+
+def _strip_managed_guidance_block(existing: str) -> str:
+    start_idx = existing.find(GUIDANCE_BLOCK_START)
+    if start_idx != -1:
+        end_idx = existing.find(GUIDANCE_BLOCK_END, start_idx + len(GUIDANCE_BLOCK_START))
+        if end_idx != -1:
+            before = existing[:start_idx].rstrip()
+            after = existing[end_idx + len(GUIDANCE_BLOCK_END) :].lstrip()
+            return f"{before}\n\n{after}" if before and after else before or after
+
+    if existing.strip().startswith(_GUIDANCE_HEADER):
+        return ""
+    legacy_sep = f"\n\n{_GUIDANCE_HEADER}"
+    legacy_idx = existing.find(legacy_sep)
+    if legacy_idx != -1:
+        return existing[:legacy_idx].rstrip()
+    return existing.strip()
+
+
+def _fit_wrapped_guidance_block(guidance: str, max_bytes: int) -> str | None:
+    cleaned = guidance.replace("\x00", "").strip()
+    if cleaned.startswith(GUIDANCE_BLOCK_START) and cleaned.endswith(GUIDANCE_BLOCK_END):
+        inner = cleaned[
+            len(GUIDANCE_BLOCK_START) : len(cleaned) - len(GUIDANCE_BLOCK_END)
+        ].strip()
+    else:
+        inner = cleaned
+    if not inner:
+        return None
+
+    scrubbed_lines = [
+        scrub_text(line.replace("\x00", ""), field="compaction.instructions")[0]
+        for line in inner.splitlines()
+    ]
+    prefix = f"{GUIDANCE_BLOCK_START}\n"
+    suffix = f"\n{GUIDANCE_BLOCK_END}"
+    overhead = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8"))
+    if max_bytes <= overhead:
+        return None
+
+    inner_budget = max_bytes - overhead
+    kept: list[str] = []
+    for line in scrubbed_lines:
+        candidate = "\n".join((*kept, line))
+        if len(candidate.encode("utf-8")) <= inner_budget:
+            kept.append(line)
+        else:
+            break
+
+    if kept:
+        body = "\n".join(kept)
+    else:
+        truncated = _truncate_utf8_bytes(scrubbed_lines[0], inner_budget)
+        if not truncated:
+            return None
+        body = truncated
+    return f"{prefix}{body}{suffix}"
+
+
+def merge_compacted_instructions(
+    existing_instructions: str | None,
+    guidance: str | None,
+    *,
+    max_total_bytes: int = DEFAULT_MERGED_INSTRUCTIONS_MAX_BYTES,
+) -> str | None:
+    """Merge compacted guidance into agent instructions without clobbering base text."""
+    if isinstance(max_total_bytes, bool) or max_total_bytes < 1 or max_total_bytes > 60000:
+        raise ContractError("max_total_bytes: must be an integer in [1, 60000]")
+    if guidance is None or not guidance.strip():
+        return None
+
+    cleaned_existing = (existing_instructions or "").replace("\x00", "")
+    base = _strip_managed_guidance_block(cleaned_existing)
+    if not base:
+        return _fit_wrapped_guidance_block(guidance, max_total_bytes)
+
+    remaining = max_total_bytes - len(base.encode("utf-8")) - 2
+    block = _fit_wrapped_guidance_block(guidance, remaining) if remaining > 0 else None
+    if block is None:
+        has_managed = (
+            GUIDANCE_BLOCK_START in cleaned_existing or _GUIDANCE_HEADER in cleaned_existing
+        )
+        return base if has_managed else cleaned_existing
+    return f"{base}\n\n{block}"
