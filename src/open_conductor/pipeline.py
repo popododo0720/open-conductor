@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from open_conductor.adapters import AdapterRegistry, create_default_registry
+from open_conductor.adapters import AdapterRegistry, BaseHarnessAdapter, create_default_registry
 from open_conductor.admission import filter_admitted_records
 from open_conductor.compaction import run_sleep_compaction
 from open_conductor.distillation import DeltaFilterConfig, build_distillation_manifest
@@ -378,6 +378,7 @@ def run_pipeline_cycle(
     active_slot_ids = tuple(slot.slot_id for slot in active_policy.slots)
 
     vault = TrajectoryVault(vault_path)
+    existing_records = vault.load_all()
     imported_records = 0
     vault_added = 0
     if raw_factory_records:
@@ -395,6 +396,7 @@ def run_pipeline_cycle(
                 policy_id=target_policy,
                 task_key=target_task,
                 agent_slot_map=agent_slot_map,
+                existing_records=existing_records,
             )
         elif (
             overlay is not None
@@ -407,18 +409,31 @@ def run_pipeline_cycle(
                 overlay.slots[target_slot],
                 load_plugins=load_plugins,
             )
-            converted = adapter.normalize_records(
-                raw_factory_records,
-                slot_id=target_slot,
-                policy_id=target_policy,
-                task_key=target_task,
-            )
+            if (
+                isinstance(adapter, BaseHarnessAdapter)
+                and type(adapter).normalize_records is BaseHarnessAdapter.normalize_records
+            ):
+                converted = adapter.normalize_records(
+                    raw_factory_records,
+                    slot_id=target_slot,
+                    policy_id=target_policy,
+                    task_key=target_task,
+                    existing_records=existing_records,
+                )
+            else:
+                converted = adapter.normalize_records(
+                    raw_factory_records,
+                    slot_id=target_slot,
+                    policy_id=target_policy,
+                    task_key=target_task,
+                )
         else:
             converted = convert_factory_records(
                 raw_factory_records,
                 slot_id=target_slot,
                 policy_id=target_policy,
                 task_key=target_task,
+                existing_records=existing_records,
             )
         imported_records = len(converted.records)
         for rec in converted.records:

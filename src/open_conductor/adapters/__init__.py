@@ -6,6 +6,7 @@ from open_conductor.adapters.builtins import (
     CodexCliAdapter,
     HttpChatAdapter,
     LocalProcessAdapter,
+    OmpCliAdapter,
     OpenCodeCliAdapter,
     PiSdkAdapter,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "CodexCliAdapter",
     "HttpChatAdapter",
     "LocalProcessAdapter",
+    "OmpCliAdapter",
     "OpenCodeCliAdapter",
     "PiSdkAdapter",
     "ResolvedSlotRuntime",

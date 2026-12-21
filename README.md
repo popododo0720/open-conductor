@@ -55,7 +55,7 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 
 All agent integrations sit behind the `AgentAdapter` protocol and `AdapterRegistry` (`open_conductor.adapters`), so newer agent backends can be dropped in or swapped without changing core routing or evolution code:
 
-- **Default built-in adapters**: `codex-cli-v1`, `antigravity-cli-v1`, `opencode-cli-v1`, `pi-sdk-v1`, `http-chat-v1`, and `local-process-v1`.
+- **Default built-in adapters**: `codex-cli-v1`, `antigravity-cli-v1`, `opencode-cli-v1`, `omp-cli-v1`, `pi-sdk-v1`, `http-chat-v1`, and `local-process-v1`.
 - **Isolated optional adapter**: `claude-cli-v1` lives in `open_conductor.adapters.optional_claude` (`optional_separate: true`) and is excluded by default unless loaded with `--include-optional` or `--allow-plugin-refs`.
 - **Dynamic plugins**: register drop-in adapters via Python entry points (`open_conductor.adapters`), `*.adapter.json` manifests (`--plugin-dir`), or `AdapterRegistry.swap(...)` for atomic replacement.
 - **Multi-agent example**: see `overlays/example/multi-agent.overlay.example.json` (with `slot-claude` disabled by default), `overlays/example/multi-agent.policy.example.json`, and `overlays/example/harness.example.json`.

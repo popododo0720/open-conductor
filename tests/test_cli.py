@@ -519,6 +519,7 @@ class TestCli(unittest.TestCase):
         default_ids = {item["adapter_id"] for item in json.loads(list_proc.stdout)["adapters"]}
         self.assertIn("codex-cli-v1", default_ids)
         self.assertIn("antigravity-cli-v1", default_ids)
+        self.assertIn("omp-cli-v1", default_ids)
         self.assertIn("pi-sdk-v1", default_ids)
         self.assertNotIn("claude-cli-v1", default_ids)
 
@@ -530,6 +531,10 @@ class TestCli(unittest.TestCase):
         inspect_proc = _run_cli("adapters", "inspect", "codex-cli-v1")
         self.assertEqual(inspect_proc.returncode, 0, msg=inspect_proc.stderr)
         self.assertEqual(json.loads(inspect_proc.stdout)["harness_family"], "codex")
+
+        inspect_omp = _run_cli("adapters", "inspect", "omp-cli-v1")
+        self.assertEqual(inspect_omp.returncode, 0, msg=inspect_omp.stderr)
+        self.assertEqual(json.loads(inspect_omp.stdout)["harness_family"], "omp")
 
         check_proc = _run_cli("adapters", "check", multi_overlay)
         self.assertEqual(check_proc.returncode, 0, msg=check_proc.stderr)
@@ -1298,3 +1303,156 @@ class TestCli(unittest.TestCase):
             )
             self.assertEqual(err_proc.returncode, 2)
             self.assertTrue(err_proc.stderr.startswith("error:"))
+
+    def test_t15_serve_cross_cycle_retry_lineage_and_proposals(self) -> None:
+        multi_policy = str(REPO_ROOT / "overlays" / "example" / "multi-agent.policy.example.json")
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+
+        class _CrossCycleHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/agents":
+                    body: dict[str, object] = {
+                        "agents": [
+                            {
+                                "id": "ag_codex",
+                                "name": "plug-codex",
+                                "harness": "codex",
+                                "model": "codex-target-model",
+                            }
+                        ],
+                        "next": "",
+                        "end": True,
+                    }
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_c",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "ready"},
+                            }
+                        ]
+                    }
+                elif parsed.path == "/api/v1/records":
+                    after_vals = parse_qs(parsed.query).get("after")
+                    after = after_vals[0] if after_vals else None
+                    if after is None:
+                        body = {
+                            "records": [
+                                {
+                                    "id": 10,
+                                    "agent": "ag_codex",
+                                    "turn": "tu_cross_1",
+                                    "source": "adapter",
+                                    "pod_run": "pr_c1",
+                                    "seq": 1,
+                                    "at": "2026-12-20T12:00:00Z",
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "limited", "retry_after_s": 60},
+                                }
+                            ],
+                            "next": 10,
+                            "end": True,
+                        }
+                    elif after == "10":
+                        body = {
+                            "records": [
+                                {
+                                    "id": 11,
+                                    "agent": "ag_codex",
+                                    "turn": "tu_cross_1",
+                                    "source": "adapter",
+                                    "pod_run": "pr_c2",
+                                    "seq": 1,
+                                    "at": "2026-12-20T12:02:00Z",
+                                    "type": "turn_end",
+                                    "payload": {"outcome": "completed"},
+                                }
+                            ],
+                            "next": 11,
+                            "end": True,
+                        }
+                    else:
+                        body = {"records": [], "next": 11, "end": True}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CrossCycleHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                overlay_path = tmp / "overlay.json"
+                overlay_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "overlay_id": "t15-cross-cycle",
+                            "slots": {
+                                "slot-codex": {
+                                    "enabled": True,
+                                    "endpoint_ref": "cli://codex",
+                                    "model_ref": "codex-target-model",
+                                    "api_key_env": None,
+                                    "adapter": "codex-cli-v1",
+                                    "harness_name": "codex",
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                vault_path = tmp / "vault.jsonl"
+                state_path = tmp / "state.json"
+                repo_dir = tmp / "repo"
+                repo_dir.mkdir()
+
+                serve_proc = _run_cli(
+                    "serve",
+                    multi_policy,
+                    harness_cfg,
+                    str(vault_path),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    str(overlay_path),
+                    "--server-url",
+                    server_url,
+                    "--state-file",
+                    str(state_path),
+                    "--interval-seconds",
+                    "0",
+                    "--max-cycles",
+                    "2",
+                    "--fail-fast",
+                )
+                self.assertEqual(serve_proc.returncode, 0, msg=serve_proc.stderr)
+                cycle_outputs = [
+                    json.loads(line)
+                    for line in serve_proc.stdout.splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(len(cycle_outputs), 2)
+                self.assertEqual(cycle_outputs[0]["vault_added"], 1)
+                self.assertEqual(cycle_outputs[0]["vault_total"], 1)
+                self.assertEqual(cycle_outputs[1]["vault_added"], 1)
+                self.assertEqual(cycle_outputs[1]["vault_total"], 2)
+                self.assertEqual(cycle_outputs[1]["evolution_proposals"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
