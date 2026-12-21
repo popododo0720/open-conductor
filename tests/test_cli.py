@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from open_conductor.compaction import GUIDANCE_BLOCK_END, GUIDANCE_BLOCK_START
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -1838,7 +1840,7 @@ class TestCli(unittest.TestCase):
             "name": "plug-codex",
             "harness": "codex",
             "model": "codex-target-model",
-            "instructions": None,
+            "instructions": "You are a dedicated Codex worker.",
         }
         patched: list[tuple[str, dict[str, object]]] = []
 
@@ -2014,9 +2016,12 @@ class TestCli(unittest.TestCase):
                 instr = patch_body["instructions"]
                 self.assertIsInstance(instr, str)
                 assert isinstance(instr, str)
+                expected_prefix = f"You are a dedicated Codex worker.\n\n{GUIDANCE_BLOCK_START}\n"
+                self.assertTrue(instr.startswith(expected_prefix))
                 self.assertIn("[Open-Conductor Compacted Guidance]", instr)
                 self.assertIn("Pitfalls:", instr)
                 self.assertIn("Runbook:", instr)
+                self.assertTrue(instr.endswith(f"\n{GUIDANCE_BLOCK_END}"))
         finally:
             server.shutdown()
             server.server_close()

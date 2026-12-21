@@ -6,10 +6,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from open_conductor import (
+    GUIDANCE_BLOCK_END,
+    GUIDANCE_BLOCK_START,
     ContractError,
     HarnessConfig,
     HarnessPart,
     TrajectoryRecord,
+    merge_compacted_instructions,
     parse_harness_config,
     parse_knowledge_markdown,
     parse_trajectory_record,
@@ -247,3 +250,58 @@ class TestCompaction(unittest.TestCase):
             self.assertIsNotNone(bounded)
             assert bounded is not None
             self.assertLessEqual(len(bounded.encode("utf-8")), 96)
+
+    def test_merge_compacted_instructions_preserves_base_and_is_idempotent(self) -> None:
+        self.assertIsNone(merge_compacted_instructions("Base role.", None))
+        self.assertIsNone(merge_compacted_instructions("Base role.", "   \n  "))
+
+        g1 = "[Open-Conductor Compacted Guidance]\nPitfalls:\n- task: avoid timeout"
+        g2 = "[Open-Conductor Compacted Guidance]\nRunbook:\n- task: run check.sh"
+
+        wrapped = merge_compacted_instructions(None, g1)
+        self.assertIsNotNone(wrapped)
+        assert wrapped is not None
+        self.assertTrue(wrapped.startswith(f"{GUIDANCE_BLOCK_START}\n"))
+        self.assertTrue(wrapped.endswith(f"\n{GUIDANCE_BLOCK_END}"))
+        self.assertEqual(merge_compacted_instructions(wrapped, g1), wrapped)
+
+        base = "You are a dedicated Codex worker."
+        merged_v1 = merge_compacted_instructions(base, g1)
+        self.assertIsNotNone(merged_v1)
+        assert merged_v1 is not None
+        self.assertTrue(merged_v1.startswith(f"{base}\n\n{GUIDANCE_BLOCK_START}\n"))
+        self.assertIn("avoid timeout", merged_v1)
+        self.assertTrue(merged_v1.endswith(f"\n{GUIDANCE_BLOCK_END}"))
+        self.assertEqual(merge_compacted_instructions(merged_v1, g1), merged_v1)
+
+        merged_v2 = merge_compacted_instructions(merged_v1, g2)
+        self.assertIsNotNone(merged_v2)
+        assert merged_v2 is not None
+        self.assertTrue(merged_v2.startswith(f"{base}\n\n{GUIDANCE_BLOCK_START}\n"))
+        self.assertNotIn("avoid timeout", merged_v2)
+        self.assertIn("run check.sh", merged_v2)
+        self.assertEqual(merged_v2.count(GUIDANCE_BLOCK_START), 1)
+        self.assertEqual(merged_v2.count(GUIDANCE_BLOCK_END), 1)
+
+        legacy_only = f"{g1}"
+        migrated_only = merge_compacted_instructions(legacy_only, g2)
+        self.assertEqual(migrated_only, f"{GUIDANCE_BLOCK_START}\n{g2}\n{GUIDANCE_BLOCK_END}")
+
+        legacy_with_base = f"{base}\n\n{g1}"
+        migrated = merge_compacted_instructions(legacy_with_base, g2)
+        self.assertEqual(migrated, merged_v2)
+
+        tight = merge_compacted_instructions(base, g1, max_total_bytes=160)
+        self.assertIsNotNone(tight)
+        assert tight is not None
+        self.assertTrue(tight.startswith(f"{base}\n\n{GUIDANCE_BLOCK_START}\n"))
+        self.assertTrue(tight.endswith(f"\n{GUIDANCE_BLOCK_END}"))
+        self.assertLessEqual(len(tight.encode("utf-8")), 160)
+
+        full_base = "X" * 120
+        preserved = merge_compacted_instructions(full_base, g1, max_total_bytes=120)
+        self.assertEqual(preserved, full_base)
+
+        for bad in (0, True, 60001):
+            with self.assertRaises(ContractError):
+                merge_compacted_instructions(base, g1, max_total_bytes=bad)
