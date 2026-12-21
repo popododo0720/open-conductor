@@ -50,7 +50,7 @@ from open_conductor.factory_client import (
 from open_conductor.pipeline import (
     apply_route_to_factory,
     filter_policy_by_overlay,
-    map_agents_to_slots,
+    resolve_agent_slot_map,
     run_pipeline_cycle,
     verify_factory_live,
 )
@@ -408,6 +408,7 @@ def _write_converted_records(
             "added": added,
             "skipped_deltas": result.skipped_deltas,
             "deduplicated_events": result.deduplicated_events,
+            "unmapped_agent_records": result.unmapped_agent_records,
             "fallback_triggers": [trig.value for trig in result.fallback_triggers],
         }
         if next_cursor is not None:
@@ -602,31 +603,32 @@ def _handle_factory_sync(
                 max_page_bytes=FACTORY_MAX_RECORD_PAGE_BYTES,
             )
         )
-        agent_slot_map: dict[str, SlotId] = {}
-        fallback_slot_id: SlotId
-        if overlay_path is not None:
-            overlay = parse_overlay_config(parse_json_file(overlay_path))
-            registry = create_default_registry(
+        overlay = (
+            parse_overlay_config(parse_json_file(overlay_path))
+            if overlay_path is not None
+            else None
+        )
+        registry = (
+            create_default_registry(
                 include_optional=include_optional,
                 plugin_dir=plugin_dir,
             )
+            if overlay is not None
+            else None
+        )
+        agents: tuple[FactoryAgentSummary, ...] = ()
+        fallback_slot_id: SlotId
+        if overlay is not None:
             enabled_slots = [
                 sid for sid in sorted(overlay.slots.keys(), key=str) if overlay.slots[sid].enabled
             ]
             if not enabled_slots:
                 raise ContractError("overlay defines no enabled slots")
-            agents: tuple[FactoryAgentSummary, ...] = ()
             try:
                 agents = client.list_agents()
             except ContractError as exc:
                 if "HTTP 404" not in str(exc):
                     raise
-            agent_slot_map = map_agents_to_slots(
-                agents,
-                overlay,
-                registry=registry,
-                load_plugins=allow_plugin_refs,
-            )
             fallback_slot_id = SlotId(slot_id) if slot_id is not None else enabled_slots[0]
         else:
             assert slot_id is not None
@@ -639,6 +641,16 @@ def _handle_factory_sync(
             agent=agent,
             types=_parse_types_arg(raw_types),
         )
+        resolved_agent_slot_map: dict[str, SlotId] | None = None
+        if overlay is not None:
+            resolved_agent_slot_map = resolve_agent_slot_map(
+                overlay,
+                agents=agents,
+                raw_records=batch.records,
+                client=client,
+                registry=registry,
+                load_plugins=allow_plugin_refs,
+            )
         existing_records = (
             TrajectoryVault(output).load_all()
             if output is not None and output.exists()
@@ -649,8 +661,9 @@ def _handle_factory_sync(
             slot_id=fallback_slot_id,
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
-            agent_slot_map=agent_slot_map or None,
+            agent_slot_map=resolved_agent_slot_map,
             existing_records=existing_records,
+            drop_unmapped_agents=overlay is not None,
         )
         _write_converted_records(result, output, next_cursor=batch.next_after)
         if state_store is not None:
@@ -728,6 +741,7 @@ def _handle_factory_verify(
         "converted_trajectories": report.converted_trajectories,
         "skipped_deltas": report.skipped_deltas,
         "deduplicated_events": report.deduplicated_events,
+        "unmapped_agent_records": report.unmapped_agent_records,
         "fallback_triggers": list(report.fallback_triggers),
     }
     print(json.dumps(payload))
@@ -797,12 +811,6 @@ def _execute_single_cycle(
             except ContractError as exc:
                 if "HTTP 404" not in str(exc):
                     raise
-            agent_slot_map = map_agents_to_slots(
-                agents,
-                overlay,
-                registry=registry,
-                load_plugins=allow_plugin_refs,
-            )
         try:
             logins = live_client.list_logins()
         except ContractError as exc:
@@ -818,6 +826,15 @@ def _execute_single_cycle(
         )
         raw_records = batch.records
         next_cursor = batch.next_after
+        if overlay is not None:
+            agent_slot_map = resolve_agent_slot_map(
+                overlay,
+                agents=agents,
+                raw_records=raw_records,
+                client=live_client,
+                registry=registry,
+                load_plugins=allow_plugin_refs,
+            )
 
     ingest_slot: SlotId | None = None
     if slot_id is not None:
@@ -830,6 +847,7 @@ def _execute_single_cycle(
             raise ContractError("--task-key must be non-empty")
         ingest_task = TaskKey(task_key)
 
+    has_live_overlay = overlay is not None and live_client is not None
     report = run_pipeline_cycle(
         policy,
         harness_config,
@@ -840,14 +858,20 @@ def _execute_single_cycle(
         load_plugins=allow_plugin_refs,
         raw_factory_records=raw_records,
         factory_logins=logins,
-        agent_slot_map=agent_slot_map or None,
+        agent_slot_map=agent_slot_map if has_live_overlay else None,
         ingest_slot_id=ingest_slot,
         ingest_task_key=ingest_task,
         now=now_dt,
         next_cursor=next_cursor,
+        drop_unmapped_agents=has_live_overlay,
     )
     applied_patches: tuple[str, ...] = ()
-    if apply_route and live_client is not None and overlay is not None:
+    if (
+        apply_route
+        and live_client is not None
+        and overlay is not None
+        and report.route_reason != "all-slots-circuit-open"
+    ):
         applied_patches = apply_route_to_factory(
             live_client,
             agents,
@@ -876,6 +900,7 @@ def _execute_single_cycle(
         "route_reason": report.route_reason,
         "applied_patches": list(applied_patches),
         "next_cursor": report.next_cursor,
+        "unmapped_agent_records": report.unmapped_agent_records,
         "compaction_files_written": list(report.compaction_files_written),
         "replay_samples": report.replay_samples,
         "evolution_proposals": report.evolution_proposals,

@@ -1456,3 +1456,147 @@ class TestCli(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_t16_run_cycle_skips_apply_route_when_circuit_open_and_drops_unmapped(self) -> None:
+        multi_policy = str(REPO_ROOT / "overlays" / "example" / "multi-agent.policy.example.json")
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+        patched: list[tuple[str, dict[str, object]]] = []
+
+        class _CircuitOpenHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/agents":
+                    body: dict[str, object] = {
+                        "agents": [
+                            {
+                                "id": "ag_codex",
+                                "name": "plug-codex",
+                                "harness": "codex",
+                                "model": "old-model",
+                            }
+                        ],
+                        "next": "",
+                        "end": True,
+                    }
+                elif parsed.path == "/api/v1/logins":
+                    body = {
+                        "logins": [
+                            {
+                                "id": "lg_c",
+                                "harness": "codex",
+                                "group": "grp-codex",
+                                "state": {"type": "ready"},
+                            }
+                        ]
+                    }
+                elif parsed.path == "/api/v1/records":
+                    body = {
+                        "records": [
+                            {
+                                "id": 50,
+                                "agent": "ag_codex",
+                                "turn": "tu_open_1",
+                                "source": "adapter",
+                                "pod_run": "pr_o1",
+                                "seq": 1,
+                                "at": "2026-12-20T12:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "limited", "retry_after_s": 300},
+                            },
+                            {
+                                "id": 51,
+                                "agent": "ag_gone",
+                                "turn": "tu_gone_1",
+                                "source": "adapter",
+                                "pod_run": "pr_g1",
+                                "seq": 1,
+                                "at": "2026-12-20T12:00:05Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                        ],
+                        "next": 51,
+                        "end": True,
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_PATCH(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_obj: object = json.loads(self.rfile.read(length).decode("utf-8"))
+                assert isinstance(raw_obj, dict)
+                patched.append((self.path, {str(k): v for k, v in raw_obj.items()}))
+                encoded = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CircuitOpenHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            server_url = f"http://127.0.0.1:{server.server_port}"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                overlay_path = tmp / "overlay.json"
+                overlay_path.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "overlay_id": "t16-circuit-open",
+                            "slots": {
+                                "slot-codex": {
+                                    "enabled": True,
+                                    "endpoint_ref": "cli://codex",
+                                    "model_ref": "codex-target-model",
+                                    "api_key_env": None,
+                                    "adapter": "codex-cli-v1",
+                                    "harness_name": "codex",
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                vault_path = tmp / "vault.jsonl"
+                repo_dir = tmp / "repo"
+                repo_dir.mkdir()
+
+                proc = _run_cli(
+                    "run-cycle",
+                    multi_policy,
+                    harness_cfg,
+                    str(vault_path),
+                    "--repo-root",
+                    str(repo_dir),
+                    "--overlay",
+                    str(overlay_path),
+                    "--server-url",
+                    server_url,
+                    "--now",
+                    "2026-12-20T12:00:30Z",
+                    "--apply-route",
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["route_reason"], "all-slots-circuit-open")
+                self.assertEqual(payload["applied_patches"], [])
+                self.assertEqual(payload["imported_records"], 1)
+                self.assertEqual(payload["unmapped_agent_records"], 1)
+                self.assertEqual(patched, [])
+        finally:
+            server.shutdown()
+            server.server_close()

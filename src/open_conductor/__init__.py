@@ -97,6 +97,7 @@ from open_conductor.factory_client import (
     FactoryClientConfig,
     FactoryRecordsPage,
     FactorySyncBatch,
+    parse_factory_agent_response,
     parse_factory_records_response,
     parse_sse_record_lines,
     validate_factory_server_url,
@@ -106,6 +107,7 @@ from open_conductor.pipeline import (
     apply_route_to_factory,
     filter_policy_by_overlay,
     filter_ready_slots,
+    resolve_agent_slot_map,
     run_pipeline_cycle,
 )
 from open_conductor.router import (
@@ -273,6 +275,7 @@ __all__ = [
     "map_factory_outcome",
     "merge_and_prune_entries",
     "parse_adapter_plugin_manifest",
+    "parse_factory_agent_response",
     "parse_factory_blob_ref",
     "parse_factory_records_response",
     "parse_harness_config",
@@ -288,6 +291,7 @@ __all__ = [
     "propose_harness_mutations",
     "render_delta_filtered_examples",
     "render_knowledge_markdown",
+    "resolve_agent_slot_map",
     "run_pipeline_cycle",
     "run_sleep_compaction",
     "run_weekly_evolution",
