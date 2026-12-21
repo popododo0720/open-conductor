@@ -530,11 +530,9 @@ def apply_admission_promotions(
         if upd.pr_merged_at is not None and now < upd.pr_merged_at:
             continue
 
-        sealed_val: bool | None
-        if record.sealed_eval_passed:
-            sealed_val = True
-        else:
-            sealed_val = upd.sealed_eval_passed
+        sealed_val: bool | None = (
+            True if record.sealed_eval_passed else upd.sealed_eval_passed
+        )
 
         decision = evaluate_admission(
             AdmissionEvidence(
