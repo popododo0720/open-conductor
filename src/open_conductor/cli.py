@@ -533,11 +533,17 @@ def _handle_factory_import(
         if not slot_id.strip() or not policy_id.strip() or not task_key.strip():
             raise ContractError("slot_id, policy_id, and task_key must be non-empty")
 
+        existing_records = (
+            TrajectoryVault(output).load_all()
+            if output is not None and output.exists()
+            else ()
+        )
         result = convert_factory_records(
             raw_records,
             slot_id=SlotId(slot_id),
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
+            existing_records=existing_records,
         )
         _write_converted_records(result, output)
     except (ContractError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -633,12 +639,18 @@ def _handle_factory_sync(
             agent=agent,
             types=_parse_types_arg(raw_types),
         )
+        existing_records = (
+            TrajectoryVault(output).load_all()
+            if output is not None and output.exists()
+            else ()
+        )
         result = convert_factory_records(
             batch.records,
             slot_id=fallback_slot_id,
             policy_id=PolicyId(policy_id),
             task_key=TaskKey(task_key),
             agent_slot_map=agent_slot_map or None,
+            existing_records=existing_records,
         )
         _write_converted_records(result, output, next_cursor=batch.next_after)
         if state_store is not None:

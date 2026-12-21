@@ -77,6 +77,24 @@ class OpenCodeCliAdapter(BaseHarnessAdapter):
         )
 
 
+class OmpCliAdapter(BaseHarnessAdapter):
+    def __init__(self) -> None:
+        super().__init__(
+            AdapterDescriptor(
+                adapter_id=AdapterId("omp-cli-v1"),
+                harness_family="omp",
+                protocol_version=1,
+                auth_mode=AdapterAuthMode.API_KEY,
+                optional_separate=False,
+                capabilities=(*_CLI_CORE_CAPABILITIES, AdapterCapability.OPENAI_COMPAT),
+                default_harness_name="omp",
+                default_adapter_cmd=(_FACTORY_PLUGIN_BIN, "run", "omp-cli-v1"),
+                default_keeper_cmd=(_FACTORY_PLUGIN_BIN, "keeper", "omp-cli-v1"),
+                description="Protocol 1 adapter for OMP CLI sessions.",
+            )
+        )
+
+
 class PiSdkAdapter(BaseHarnessAdapter):
     def __init__(self) -> None:
         super().__init__(
@@ -150,6 +168,7 @@ BUILTIN_ADAPTER_FACTORIES: tuple[Callable[[], AgentAdapter], ...] = (
     CodexCliAdapter,
     AntigravityCliAdapter,
     OpenCodeCliAdapter,
+    OmpCliAdapter,
     PiSdkAdapter,
     HttpChatAdapter,
     LocalProcessAdapter,

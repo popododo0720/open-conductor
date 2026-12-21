@@ -78,6 +78,7 @@ class TestAdapters(unittest.TestCase):
                 "codex-cli-v1",
                 "http-chat-v1",
                 "local-process-v1",
+                "omp-cli-v1",
                 "opencode-cli-v1",
                 "pi-sdk-v1",
             },
@@ -332,6 +333,7 @@ class TestAdapters(unittest.TestCase):
             "codex-cli-v1": ("codex", False),
             "antigravity-cli-v1": ("agy", False),
             "opencode-cli-v1": ("omo", False),
+            "omp-cli-v1": ("omp", False),
             "pi-sdk-v1": ("pi", False),
             "claude-cli-v1": ("claude", True),
         }
@@ -374,11 +376,18 @@ class TestAdapters(unittest.TestCase):
                         adapter="opencode-cli-v1",
                         factory_image="ghcr.io/example/factory-harness-cli:v1",
                     ),
+                    SlotId("slot-omp"): LocalSlotBinding(
+                        endpoint_ref="cli://omp",
+                        model_ref="${CONDUCTOR_OMP_MODEL}",
+                        api_key_env=None,
+                        adapter="omp-cli-v1",
+                        factory_image="ghcr.io/example/factory-harness-cli:v1",
+                    ),
                 }
             ),
         )
         exported = reg.project_overlay_to_factoryd(minimal_overlay, env={})
-        self.assertEqual(set(exported.keys()), {"agy", "omo"})
+        self.assertEqual(set(exported.keys()), {"agy", "omo", "omp"})
         self.assertEqual(
             exported["agy"],
             {
@@ -393,6 +402,14 @@ class TestAdapters(unittest.TestCase):
                 "image": "ghcr.io/example/factory-harness-cli:v1",
                 "adapter": [plugin_bin, "run", "opencode-cli-v1"],
                 "keeper": [plugin_bin, "keeper", "opencode-cli-v1"],
+            },
+        )
+        self.assertEqual(
+            exported["omp"],
+            {
+                "image": "ghcr.io/example/factory-harness-cli:v1",
+                "adapter": [plugin_bin, "run", "omp-cli-v1"],
+                "keeper": [plugin_bin, "keeper", "omp-cli-v1"],
             },
         )
 

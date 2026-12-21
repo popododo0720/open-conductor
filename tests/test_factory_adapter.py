@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from open_conductor.contracts import parse_trajectory_record
 from open_conductor.factory_adapter import (
     FACTORY_DEFAULT_COOLING_SECONDS,
     FACTORY_MAX_SAFE_INT,
@@ -14,7 +15,7 @@ from open_conductor.factory_adapter import (
     project_factoryd_harnesses,
     validate_factory_id,
 )
-from open_conductor.types import ContractError, Outcome, PolicyId, SlotId, TaskKey
+from open_conductor.types import AttemptId, ContractError, Outcome, PolicyId, SlotId, TaskKey
 
 
 def _valid_sha256() -> str:
@@ -497,3 +498,123 @@ class TestFactoryAdapter(unittest.TestCase):
                     policy_id=PolicyId("ucb1-multi-v1"),
                     task_key=TaskKey("factory/bad"),
                 )
+
+    def test_cross_cycle_existing_records_links_retries_and_is_idempotent(self) -> None:
+        batch1_raw: list[dict[str, object]] = [
+            {
+                "id": 10,
+                "agent": "ag_codex",
+                "turn": "tu_r",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 1,
+                "at": "2026-12-20T10:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "limited", "retry_after_s": 60},
+            }
+        ]
+        batch1 = convert_factory_records(
+            batch1_raw,
+            slot_id=SlotId("slot-primary"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/retry"),
+        )
+        self.assertEqual(len(batch1.records), 1)
+        first = batch1.records[0]
+        self.assertEqual(first.attempt_id, AttemptId("tu_r.a1"))
+        self.assertIsNone(first.parent_attempt_id)
+        self.assertEqual(first.outcome, Outcome.RATE_LIMITED)
+        self.assertEqual(first.policy_params["factory_record_id"], "10")
+
+        replayed = convert_factory_records(
+            batch1_raw,
+            slot_id=SlotId("slot-primary"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/retry"),
+            existing_records=batch1.records,
+        )
+        self.assertEqual(replayed.records, batch1.records)
+
+        batch2_raw: list[dict[str, object]] = [
+            {
+                "id": 11,
+                "agent": "ag_codex",
+                "turn": "tu_r",
+                "source": "adapter",
+                "pod_run": "pr_02",
+                "seq": 1,
+                "at": "2026-12-20T10:02:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            }
+        ]
+        batch2 = convert_factory_records(
+            batch2_raw,
+            slot_id=SlotId("slot-primary"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/retry"),
+            existing_records=batch1.records,
+        )
+        self.assertEqual(len(batch2.records), 1)
+        second = batch2.records[0]
+        self.assertEqual(second.attempt_id, AttemptId("tu_r.a2"))
+        self.assertEqual(second.parent_attempt_id, AttemptId("tu_r.a1"))
+        self.assertEqual(second.outcome, Outcome.SUCCESS)
+        self.assertEqual(second.policy_params["factory_record_id"], "11")
+
+        legacy_record = parse_trajectory_record(
+            {
+                "schema_version": "1.0",
+                "attempt_id": "tu_legacy.a1",
+                "parent_attempt_id": None,
+                "run_id": "run-tu_legacy",
+                "task_key": "factory/retry",
+                "slot_id": "slot-primary",
+                "policy_id": "ucb1-v1",
+                "policy_params": {"factory_source": "adapter"},
+                "eval_score": 0.0,
+                "sealed_eval_passed": False,
+                "pr_merged": False,
+                "incident_free_24h": False,
+                "scrubbed": True,
+                "outcome": "rate_limited",
+                "created_at": "2026-12-20T09:00:00Z",
+                "steps": [],
+            }
+        )
+        legacy_replay_and_retry: list[dict[str, object]] = [
+            {
+                "id": 20,
+                "agent": "ag_codex",
+                "turn": "tu_legacy",
+                "source": "adapter",
+                "pod_run": "pr_03",
+                "seq": 1,
+                "at": "2026-12-20T09:00:00+00:00",
+                "type": "turn_end",
+                "payload": {"outcome": "limited"},
+            },
+            {
+                "id": 21,
+                "agent": "ag_codex",
+                "turn": "tu_legacy",
+                "source": "adapter",
+                "pod_run": "pr_04",
+                "seq": 1,
+                "at": "2026-12-20T09:05:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+        ]
+        legacy_res = convert_factory_records(
+            legacy_replay_and_retry,
+            slot_id=SlotId("slot-primary"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/retry"),
+            existing_records=(legacy_record,),
+        )
+        self.assertEqual(len(legacy_res.records), 2)
+        self.assertEqual(legacy_res.records[0], legacy_record)
+        self.assertEqual(legacy_res.records[1].attempt_id, AttemptId("tu_legacy.a2"))
+        self.assertEqual(legacy_res.records[1].parent_attempt_id, AttemptId("tu_legacy.a1"))
+        self.assertEqual(legacy_res.records[1].outcome, Outcome.SUCCESS)

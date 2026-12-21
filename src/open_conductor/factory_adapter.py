@@ -4,6 +4,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from open_conductor.contracts import scrub_trajectory_payload, validate_public_hygiene
@@ -14,6 +15,7 @@ FACTORY_MAX_SAFE_INT = 9007199254740991
 
 _FACTORY_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_TURN_ATTEMPT_RE = re.compile(r"\A(.+)\.a([1-9][0-9]*)\Z")
 _VALID_STEP_KINDS = frozenset({"plan", "tool", "edit", "verify", "review"})
 
 
@@ -192,6 +194,7 @@ def convert_factory_records(
     policy_id: PolicyId,
     task_key: TaskKey,
     agent_slot_map: Mapping[str, SlotId] | None = None,
+    existing_records: Sequence[TrajectoryRecord] = (),
 ) -> FactoryConversionResult:
     """Convert factory event records into scrubbed Open-Conductor TrajectoryRecords."""
     seen_keys: set[FactoryReplayKey] = set()
@@ -200,6 +203,21 @@ def convert_factory_records(
     fallback_triggers: list[FactoryFallbackTrigger] = []
     pending_steps: dict[str, list[dict[str, object]]] = {}
     attempt_counts: dict[str, int] = {}
+    existing_by_record_id: dict[tuple[str, str], TrajectoryRecord] = {}
+    existing_legacy: dict[tuple[str, str, Outcome, SlotId], TrajectoryRecord] = {}
+    for existing in existing_records:
+        match = _TURN_ATTEMPT_RE.fullmatch(str(existing.attempt_id))
+        if match is None:
+            continue
+        turn_key = match.group(1)
+        attempt_num = int(match.group(2))
+        attempt_counts[turn_key] = max(attempt_counts.get(turn_key, 0), attempt_num)
+        raw_existing_id = existing.policy_params.get("factory_record_id")
+        if isinstance(raw_existing_id, str) and raw_existing_id:
+            existing_by_record_id[(turn_key, raw_existing_id)] = existing
+        else:
+            created_iso = existing.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+            existing_legacy[(turn_key, created_iso, existing.outcome, existing.slot_id)] = existing
     records: list[TrajectoryRecord] = []
 
     for idx, rec in enumerate(raw_records):
@@ -382,18 +400,43 @@ def convert_factory_records(
             if trigger is not None:
                 fallback_triggers.append(trigger)
 
+            effective_slot = (
+                agent_slot_map.get(rec_agent, slot_id)
+                if rec_agent is not None and agent_slot_map is not None
+                else slot_id
+            )
+            try:
+                parsed_at = datetime.fromisoformat(at_value)
+            except ValueError as exc:
+                raise ContractError(
+                    f"{field}.at: invalid RFC 3339 timestamp {at_value!r}"
+                ) from exc
+            if parsed_at.tzinfo is None or parsed_at.tzinfo.utcoffset(parsed_at) is None:
+                raise ContractError(f"{field}.at: timestamp must include timezone offset")
+            normalized_at = parsed_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+            matched_existing = existing_by_record_id.get((turn_id, rec_id))
+            if matched_existing is None:
+                matched_existing = existing_legacy.get(
+                    (turn_id, normalized_at, mapped_outcome, effective_slot)
+                )
+            if matched_existing is not None:
+                pending_steps.pop(turn_id, [])
+                records.append(matched_existing)
+                continue
+
             next_attempt = attempt_counts.get(turn_id, 0) + 1
             attempt_counts[turn_id] = next_attempt
             attempt_id = f"{turn_id}.a{next_attempt}"
             parent_id = f"{turn_id}.a{next_attempt - 1}" if next_attempt > 1 else None
-            policy_params: dict[str, object] = {"factory_source": source.value}
+            policy_params: dict[str, object] = {
+                "factory_source": source.value,
+                "factory_record_id": rec_id,
+            }
             if backoff_s is not None:
                 policy_params["retry_backoff_s"] = backoff_s
-            effective_slot = slot_id
             if rec_agent is not None:
                 policy_params["factory_agent"] = rec_agent
-                if agent_slot_map is not None:
-                    effective_slot = agent_slot_map.get(rec_agent, slot_id)
 
             steps = pending_steps.pop(turn_id, [])
             raw_trajectory: dict[str, object] = {
@@ -415,6 +458,7 @@ def convert_factory_records(
                 "steps": steps,
             }
             scrubbed = scrub_trajectory_payload(raw_trajectory)
+            existing_by_record_id[(turn_id, rec_id)] = scrubbed.record
             records.append(scrubbed.record)
 
     return FactoryConversionResult(

@@ -21,6 +21,7 @@ from open_conductor.types import (
     PolicyId,
     SlotId,
     TaskKey,
+    TrajectoryRecord,
 )
 
 _ENV_REF_EXTRACT_RE = re.compile(r"^\$\{([A-Z][A-Z0-9_]{1,63})\}$")
@@ -273,12 +274,14 @@ class BaseHarnessAdapter:
         slot_id: SlotId,
         policy_id: PolicyId,
         task_key: TaskKey,
+        existing_records: Sequence[TrajectoryRecord] = (),
     ) -> FactoryConversionResult:
         return convert_factory_records(
             raw_records,
             slot_id=slot_id,
             policy_id=policy_id,
             task_key=task_key,
+            existing_records=existing_records,
         )
 
     def build_agent_patch(

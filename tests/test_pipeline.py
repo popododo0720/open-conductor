@@ -25,6 +25,7 @@ from open_conductor.pipeline import (
     verify_factory_live,
 )
 from open_conductor.types import (
+    AttemptId,
     CompactionConfig,
     ContractError,
     EvolutionGateConfig,
@@ -776,3 +777,89 @@ class TestPipeline(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_incremental_multi_cycle_retry_preserves_lineage_and_emits_proposals(self) -> None:
+        policy = _router_policy()
+        overlay = _remote_only_overlay()
+        harness_cfg = _harness_config()
+        reg = create_default_registry(discover_entry_points=False)
+
+        cycle1_raw: list[dict[str, object]] = [
+            {
+                "id": 10,
+                "agent": "ag_primary",
+                "turn": "tu_retry_1",
+                "source": "adapter",
+                "pod_run": "pr_01",
+                "seq": 1,
+                "at": "2026-12-20T12:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "limited", "retry_after_s": 30},
+            }
+        ]
+        cycle2_raw: list[dict[str, object]] = [
+            {
+                "id": 11,
+                "agent": "ag_primary",
+                "turn": "tu_retry_1",
+                "source": "adapter",
+                "pod_run": "pr_02",
+                "seq": 1,
+                "at": "2026-12-20T12:01:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+
+            r1 = run_pipeline_cycle(
+                policy,
+                harness_cfg,
+                vault_path,
+                root,
+                overlay=overlay,
+                registry=reg,
+                raw_factory_records=cycle1_raw,
+                now=datetime(2026, 12, 20, 12, 0, 30, tzinfo=UTC),
+            )
+            self.assertEqual(r1.vault_added, 1)
+            self.assertEqual(r1.vault_total, 1)
+
+            r2 = run_pipeline_cycle(
+                policy,
+                harness_cfg,
+                vault_path,
+                root,
+                overlay=overlay,
+                registry=reg,
+                raw_factory_records=cycle2_raw,
+                now=datetime(2026, 12, 20, 12, 1, 30, tzinfo=UTC),
+            )
+            self.assertEqual(r2.vault_added, 1)
+            self.assertEqual(r2.vault_total, 2)
+            self.assertEqual(r2.replay_samples, 1)
+            self.assertEqual(r2.evolution_proposals, 1)
+
+            stored = TrajectoryVault(vault_path).load_all()
+            self.assertEqual(len(stored), 2)
+            self.assertEqual(stored[0].attempt_id, AttemptId("tu_retry_1.a1"))
+            self.assertIsNone(stored[0].parent_attempt_id)
+            self.assertEqual(stored[1].attempt_id, AttemptId("tu_retry_1.a2"))
+            self.assertEqual(stored[1].parent_attempt_id, AttemptId("tu_retry_1.a1"))
+
+            r3 = run_pipeline_cycle(
+                policy,
+                harness_cfg,
+                vault_path,
+                root,
+                overlay=overlay,
+                registry=reg,
+                raw_factory_records=cycle2_raw,
+                now=datetime(2026, 12, 20, 12, 2, 0, tzinfo=UTC),
+            )
+            self.assertEqual(r3.vault_added, 0)
+            self.assertEqual(r3.vault_total, 2)
