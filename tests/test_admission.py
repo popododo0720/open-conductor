@@ -49,7 +49,13 @@ def _find_bunx() -> str | None:
     return None
 
 
-def _record(attempt_id: str, *, pr_merged: bool = True) -> TrajectoryRecord:
+def _record(
+    attempt_id: str,
+    *,
+    sealed: bool = True,
+    pr_merged: bool = True,
+    incident_free: bool = True,
+) -> TrajectoryRecord:
     return parse_trajectory_record(
         {
             "schema_version": "1.0",
@@ -61,9 +67,9 @@ def _record(attempt_id: str, *, pr_merged: bool = True) -> TrajectoryRecord:
             "policy_id": "ucb1-v1",
             "policy_params": {"exploration_c": 1.4},
             "eval_score": 0.9,
-            "sealed_eval_passed": True,
+            "sealed_eval_passed": sealed,
             "pr_merged": pr_merged,
-            "incident_free_24h": pr_merged,
+            "incident_free_24h": incident_free,
             "scrubbed": True,
             "outcome": "success",
             "created_at": "2026-12-18T12:00:00Z",
