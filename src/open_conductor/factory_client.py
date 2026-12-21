@@ -232,6 +232,58 @@ def parse_factory_records_response(
     )
 
 
+def _parse_factory_agent_summary(
+    agent_map: Mapping[str, object],
+    field: str,
+) -> FactoryAgentSummary:
+    raw_id = agent_map.get("id")
+    if not isinstance(raw_id, str):
+        raise ContractError(f"{field}.id: expected string")
+    agent_id = validate_factory_id(raw_id, field=f"{field}.id")
+
+    raw_name = agent_map.get("name")
+    raw_harness = agent_map.get("harness")
+    raw_model = agent_map.get("model")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ContractError(f"{field}.name: expected non-empty string")
+    if not isinstance(raw_harness, str) or not raw_harness.strip():
+        raise ContractError(f"{field}.harness: expected non-empty string")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise ContractError(f"{field}.model: expected non-empty string")
+
+    login_group: str | None = None
+    raw_grants = agent_map.get("grants")
+    if raw_grants is not None:
+        grants_map = _to_str_dict(raw_grants, f"{field}.grants")
+        raw_login_group = grants_map.get("login_group")
+        if isinstance(raw_login_group, str) and raw_login_group.strip():
+            login_group = raw_login_group
+
+    deleted = bool(agent_map.get("deleted_at"))
+    return FactoryAgentSummary(
+        agent_id=agent_id,
+        name=raw_name,
+        harness=raw_harness,
+        model=raw_model,
+        login_group=login_group,
+        deleted=deleted,
+    )
+
+
+def parse_factory_agent_response(
+    body: bytes,
+    *,
+    max_bytes: int = FACTORY_MAX_PAGE_BYTES,
+) -> FactoryAgentSummary:
+    """Parse a bounded GET /api/v1/agents/{id} JSON body into an agent summary."""
+    loaded = _decode_json_body(body, max_bytes=max_bytes, label="factory agent response")
+    root = _to_str_dict(loaded, "factory.agent_response")
+    if "agent" in root and "id" not in root:
+        agent_map = _to_str_dict(root["agent"], "factory.agent_response.agent")
+        return _parse_factory_agent_summary(agent_map, "factory.agent_response.agent")
+    return _parse_factory_agent_summary(root, "factory.agent_response")
+
+
 def parse_factory_agents_response(
     body: bytes,
     *,
@@ -248,40 +300,7 @@ def parse_factory_agents_response(
     for idx, item in enumerate(raw_agents):
         field = f"factory.agents[{idx}]"
         agent_map = _to_str_dict(item, field)
-        raw_id = agent_map.get("id")
-        if not isinstance(raw_id, str):
-            raise ContractError(f"{field}.id: expected string")
-        agent_id = validate_factory_id(raw_id, field=f"{field}.id")
-
-        raw_name = agent_map.get("name")
-        raw_harness = agent_map.get("harness")
-        raw_model = agent_map.get("model")
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ContractError(f"{field}.name: expected non-empty string")
-        if not isinstance(raw_harness, str) or not raw_harness.strip():
-            raise ContractError(f"{field}.harness: expected non-empty string")
-        if not isinstance(raw_model, str) or not raw_model.strip():
-            raise ContractError(f"{field}.model: expected non-empty string")
-
-        login_group: str | None = None
-        raw_grants = agent_map.get("grants")
-        if raw_grants is not None:
-            grants_map = _to_str_dict(raw_grants, f"{field}.grants")
-            raw_login_group = grants_map.get("login_group")
-            if isinstance(raw_login_group, str) and raw_login_group.strip():
-                login_group = raw_login_group
-
-        deleted = bool(agent_map.get("deleted_at"))
-        agents.append(
-            FactoryAgentSummary(
-                agent_id=agent_id,
-                name=raw_name,
-                harness=raw_harness,
-                model=raw_model,
-                login_group=login_group,
-                deleted=deleted,
-            )
-        )
+        agents.append(_parse_factory_agent_summary(agent_map, field))
 
     end_value = True
     if "end" in root:
@@ -579,6 +598,16 @@ class FactoryApiClient:
             cursor = page.next_cursor
 
         return tuple(collected)
+
+    def get_agent(self, agent_id: str) -> FactoryAgentSummary:
+        """Fetch a single agent summary from GET /api/v1/agents/{id}."""
+        safe_id = validate_factory_id(agent_id, field="agent_id")
+        encoded_id = urllib.parse.quote(safe_id, safe="")
+        body = self._get_bytes(
+            f"/api/v1/agents/{encoded_id}",
+            label=f"/api/v1/agents/{safe_id}",
+        )
+        return parse_factory_agent_response(body, max_bytes=self._config.max_page_bytes)
 
     def list_logins(self) -> tuple[FactoryLoginSummary, ...]:
         """List configured login groups and states from GET /api/v1/logins."""

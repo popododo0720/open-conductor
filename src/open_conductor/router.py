@@ -160,17 +160,78 @@ class UCB1Router:
                 rt.circuit = CircuitState.HALF_OPEN
                 self._emit_action("ProbeHalfOpen", (str(slot_id),))
 
-    def seed_from_records(self, records: Sequence[TrajectoryRecord]) -> None:
-        """Warm-start slot pull and reward totals from historical TrajectoryRecords."""
-        for rec in records:
+    def seed_from_records(
+        self,
+        records: Sequence[TrajectoryRecord],
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Warm-start slot statistics and optionally circuit-breaker state from history."""
+        if now is None:
+            for rec in records:
+                rt = self._states.get(rec.slot_id)
+                if rt is None:
+                    continue
+                rt.pulls += 1
+                if rec.eval_score is not None:
+                    rt.reward_sum += rec.eval_score
+                elif rec.outcome is Outcome.SUCCESS:
+                    rt.reward_sum += 1.0
+            return
+
+        _require_aware_datetime(now, "now")
+        ordered = sorted(records, key=lambda item: (item.created_at, str(item.attempt_id)))
+        for rec in ordered:
             rt = self._states.get(rec.slot_id)
-            if rt is None:
+            if rt is None or rec.created_at > now:
                 continue
             rt.pulls += 1
             if rec.eval_score is not None:
                 rt.reward_sum += rec.eval_score
             elif rec.outcome is Outcome.SUCCESS:
                 rt.reward_sum += 1.0
+
+            if rt.circuit is CircuitState.OPEN and rt.blocked_until is not None:
+                if rec.created_at >= rt.blocked_until:
+                    rt.circuit = CircuitState.HALF_OPEN
+                else:
+                    continue
+
+            if rec.outcome is Outcome.SUCCESS:
+                rt.consecutive_failures = 0
+                rt.circuit = CircuitState.CLOSED
+                rt.blocked_until = None
+                rt.blocked_tick = 0
+            elif rec.outcome is Outcome.RATE_LIMITED:
+                raw_retry = rec.policy_params.get("retry_backoff_s")
+                retry_after_s = (
+                    raw_retry
+                    if isinstance(raw_retry, int)
+                    and not isinstance(raw_retry, bool)
+                    and raw_retry >= 0
+                    else 0
+                )
+                backoff = max(rt.spec.rate_limit_backoff_seconds, retry_after_s)
+                rt.circuit = CircuitState.OPEN
+                rt.blocked_until = rec.created_at + timedelta(seconds=backoff)
+            elif rec.outcome is Outcome.FAILURE:
+                next_fails = min(
+                    rt.spec.max_consecutive_failures,
+                    rt.consecutive_failures + 1,
+                )
+                should_open = (
+                    rt.circuit is CircuitState.HALF_OPEN
+                    or next_fails >= rt.spec.max_consecutive_failures
+                )
+                if should_open:
+                    rt.consecutive_failures = rt.spec.max_consecutive_failures
+                    rt.circuit = CircuitState.OPEN
+                    rt.blocked_until = rec.created_at + timedelta(
+                        seconds=rt.spec.cooldown_seconds
+                    )
+                else:
+                    rt.consecutive_failures = next_fails
+                    rt.circuit = CircuitState.CLOSED
 
     def select_slot(self, *, now: datetime) -> RouteDecision:
         """Select the highest-scoring eligible abstract slot or fall back safely."""

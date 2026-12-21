@@ -618,3 +618,53 @@ class TestFactoryAdapter(unittest.TestCase):
         self.assertEqual(legacy_res.records[1].attempt_id, AttemptId("tu_legacy.a2"))
         self.assertEqual(legacy_res.records[1].parent_attempt_id, AttemptId("tu_legacy.a1"))
         self.assertEqual(legacy_res.records[1].outcome, Outcome.SUCCESS)
+
+    def test_drop_unmapped_agents_drops_or_falls_back(self) -> None:
+        raw_records: list[dict[str, object]] = [
+            {
+                "id": 30,
+                "agent": "ag_known",
+                "turn": "tu_known",
+                "source": "adapter",
+                "pod_run": "pr_k1",
+                "seq": 1,
+                "at": "2026-12-20T11:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+            {
+                "id": 31,
+                "agent": "ag_unknown",
+                "turn": "tu_unknown",
+                "source": "adapter",
+                "pod_run": "pr_u1",
+                "seq": 1,
+                "at": "2026-12-20T11:01:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "completed"},
+            },
+        ]
+        agent_map = {"ag_known": SlotId("slot-codex")}
+
+        dropped = convert_factory_records(
+            raw_records,
+            slot_id=SlotId("slot-fallback"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/attr"),
+            agent_slot_map=agent_map,
+            drop_unmapped_agents=True,
+        )
+        self.assertEqual(len(dropped.records), 1)
+        self.assertEqual(dropped.records[0].slot_id, SlotId("slot-codex"))
+        self.assertEqual(dropped.unmapped_agent_records, 1)
+
+        fallback = convert_factory_records(
+            raw_records,
+            slot_id=SlotId("slot-fallback"),
+            policy_id=PolicyId("ucb1-v1"),
+            task_key=TaskKey("factory/attr"),
+            agent_slot_map=agent_map,
+        )
+        self.assertEqual(len(fallback.records), 2)
+        self.assertEqual(fallback.records[1].slot_id, SlotId("slot-fallback"))
+        self.assertEqual(fallback.unmapped_agent_records, 0)

@@ -13,6 +13,7 @@ from open_conductor.factory_client import (
     FACTORY_MAX_RECORD_PAGE_BYTES,
     FactoryApiClient,
     FactoryClientConfig,
+    parse_factory_agent_response,
     parse_factory_agents_response,
     parse_factory_logins_response,
     parse_factory_records_response,
@@ -506,6 +507,84 @@ class TestFactoryClient(unittest.TestCase):
                 json.dumps({"records": [{"id": "ev_9"}], "next_cursor": None}).encode("utf-8")
             )
             self.assertEqual(parsed_legacy.resume_cursor, "ev_9")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_parse_factory_agent_response_and_get_agent(self) -> None:
+        direct = parse_factory_agent_response(
+            json.dumps(
+                {
+                    "id": "ag_direct",
+                    "name": "codex-1",
+                    "harness": "codex",
+                    "model": "model-a",
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(direct.agent_id, "ag_direct")
+        self.assertEqual(direct.harness, "codex")
+        self.assertFalse(direct.deleted)
+
+        wrapped = parse_factory_agent_response(
+            json.dumps(
+                {
+                    "agent": {
+                        "id": "ag_wrapped",
+                        "name": "omp-1",
+                        "harness": "omp",
+                        "model": "model-b",
+                        "deleted_at": "2026-12-20T00:00:00Z",
+                    }
+                }
+            ).encode("utf-8")
+        )
+        self.assertEqual(wrapped.agent_id, "ag_wrapped")
+        self.assertEqual(wrapped.harness, "omp")
+        self.assertTrue(wrapped.deleted)
+
+        class _SingleAgentHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/v1/agents/ag_deleted":
+                    encoded = json.dumps(
+                        {
+                            "agent": {
+                                "id": "ag_deleted",
+                                "name": "one-task-1",
+                                "harness": "codex",
+                                "model": "model-c",
+                                "deleted_at": "2026-12-20T01:00:00Z",
+                            }
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _SingleAgentHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            fetched = client.get_agent("ag_deleted")
+            self.assertEqual(fetched.agent_id, "ag_deleted")
+            self.assertEqual(fetched.harness, "codex")
+            self.assertTrue(fetched.deleted)
+            with self.assertRaisesRegex(ContractError, "HTTP 404"):
+                client.get_agent("ag_missing")
         finally:
             server.shutdown()
             server.server_close()

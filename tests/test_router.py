@@ -178,6 +178,92 @@ class TestRouter(unittest.TestCase):
         with self.assertRaises(ContractError):
             router.record_outcome(SlotId("unknown"), Outcome.SUCCESS, now=t0)
 
+    def test_seed_from_records_with_now_restores_circuit_and_backoff(self) -> None:
+        t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+        primary = SlotId("slot-primary")
+        fast = SlotId("slot-fast")
+
+        def _rec(
+            attempt_id: str,
+            slot_id: str,
+            outcome: str,
+            offset_s: int,
+            *,
+            eval_score: float = 0.0,
+            policy_params: dict[str, object] | None = None,
+        ) -> TrajectoryRecord:
+            ts = (t0 + timedelta(seconds=offset_s)).isoformat().replace("+00:00", "Z")
+            return parse_trajectory_record(
+                {
+                    "schema_version": "1.0",
+                    "attempt_id": attempt_id,
+                    "parent_attempt_id": None,
+                    "run_id": f"run-{attempt_id}",
+                    "task_key": "repo/t16",
+                    "slot_id": slot_id,
+                    "policy_id": "ucb1-v1",
+                    "policy_params": policy_params or {"factory_source": "adapter"},
+                    "eval_score": eval_score,
+                    "sealed_eval_passed": False,
+                    "pr_merged": False,
+                    "incident_free_24h": False,
+                    "scrubbed": True,
+                    "outcome": outcome,
+                    "created_at": ts,
+                    "steps": [],
+                }
+            )
+
+        router_fail = UCB1Router(_make_policy(max_fails=2, cooldown=60, rl_backoff=60))
+        router_fail.seed_from_records(
+            (
+                _rec("f2", "slot-primary", "failure", 5),
+                _rec("f1", "slot-primary", "failure", 0),
+                _rec("future", "slot-fast", "rate_limited", 100),
+            ),
+            now=t0 + timedelta(seconds=30),
+        )
+        snap_fail = router_fail.snapshot()
+        self.assertEqual(snap_fail[primary].circuit, CircuitState.OPEN)
+        self.assertEqual(snap_fail[primary].blocked_until, t0 + timedelta(seconds=65))
+        self.assertEqual(snap_fail[fast].pulls, 0)
+        self.assertEqual(snap_fail[fast].circuit, CircuitState.CLOSED)
+        decision = router_fail.select_slot(now=t0 + timedelta(seconds=30))
+        self.assertEqual(decision.slot_id, fast)
+        self.assertTrue(decision.used_fallback)
+
+        router_rl = UCB1Router(_make_policy(max_fails=2, cooldown=60, rl_backoff=60))
+        router_rl.seed_from_records(
+            (
+                _rec(
+                    "rl1",
+                    "slot-primary",
+                    "rate_limited",
+                    0,
+                    policy_params={"retry_backoff_s": 120},
+                ),
+            ),
+            now=t0 + timedelta(seconds=90),
+        )
+        snap_rl = router_rl.snapshot()
+        self.assertEqual(snap_rl[primary].circuit, CircuitState.OPEN)
+        self.assertEqual(snap_rl[primary].blocked_until, t0 + timedelta(seconds=120))
+        self.assertEqual(router_rl.select_slot(now=t0 + timedelta(seconds=90)).slot_id, fast)
+
+        router_recover = UCB1Router(_make_policy(max_fails=2, cooldown=60, rl_backoff=60))
+        router_recover.seed_from_records(
+            (
+                _rec("r1", "slot-primary", "failure", 0),
+                _rec("r2", "slot-primary", "failure", 5),
+                _rec("r3", "slot-primary", "success", 70, eval_score=1.0),
+            ),
+            now=t0 + timedelta(seconds=80),
+        )
+        snap_rec = router_recover.snapshot()
+        self.assertEqual(snap_rec[primary].circuit, CircuitState.CLOSED)
+        self.assertEqual(snap_rec[primary].consecutive_failures, 0)
+        self.assertIsNone(snap_rec[primary].blocked_until)
+
     def test_everystate_conform_router_trace(self) -> None:
         bunx = _find_bunx()
         if bunx is None:

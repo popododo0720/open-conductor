@@ -94,6 +94,7 @@ class FactoryConversionResult:
     skipped_deltas: int
     deduplicated_events: int
     fallback_triggers: tuple[FactoryFallbackTrigger, ...]
+    unmapped_agent_records: int = 0
 
 
 def validate_factory_id(value: str, *, field: str = "id") -> str:
@@ -195,11 +196,13 @@ def convert_factory_records(
     task_key: TaskKey,
     agent_slot_map: Mapping[str, SlotId] | None = None,
     existing_records: Sequence[TrajectoryRecord] = (),
+    drop_unmapped_agents: bool = False,
 ) -> FactoryConversionResult:
     """Convert factory event records into scrubbed Open-Conductor TrajectoryRecords."""
     seen_keys: set[FactoryReplayKey] = set()
     skipped_deltas = 0
     deduplicated_events = 0
+    unmapped_agent_records = 0
     fallback_triggers: list[FactoryFallbackTrigger] = []
     pending_steps: dict[str, list[dict[str, object]]] = {}
     attempt_counts: dict[str, int] = {}
@@ -400,6 +403,16 @@ def convert_factory_records(
             if trigger is not None:
                 fallback_triggers.append(trigger)
 
+            if (
+                agent_slot_map is not None
+                and rec_agent is not None
+                and rec_agent not in agent_slot_map
+                and drop_unmapped_agents
+            ):
+                unmapped_agent_records += 1
+                pending_steps.pop(turn_id, [])
+                continue
+
             effective_slot = (
                 agent_slot_map.get(rec_agent, slot_id)
                 if rec_agent is not None and agent_slot_map is not None
@@ -466,6 +479,7 @@ def convert_factory_records(
         skipped_deltas=skipped_deltas,
         deduplicated_events=deduplicated_events,
         fallback_triggers=tuple(fallback_triggers),
+        unmapped_agent_records=unmapped_agent_records,
     )
 
 

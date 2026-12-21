@@ -21,6 +21,7 @@ from open_conductor.pipeline import (
     filter_policy_by_overlay,
     filter_ready_slots,
     map_agents_to_slots,
+    resolve_agent_slot_map,
     run_pipeline_cycle,
     verify_factory_live,
 )
@@ -863,3 +864,255 @@ class TestPipeline(unittest.TestCase):
             )
             self.assertEqual(r3.vault_added, 0)
             self.assertEqual(r3.vault_total, 2)
+
+    def test_resolve_agent_slot_map_deleted_created_and_http_lookup(self) -> None:
+        overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="t16-resolve",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-codex"): LocalSlotBinding(
+                        endpoint_ref="cli://codex",
+                        model_ref="codex-m",
+                        api_key_env=None,
+                        adapter="codex-cli-v1",
+                        harness_name="codex",
+                    ),
+                    SlotId("slot-omp"): LocalSlotBinding(
+                        endpoint_ref="cli://omp",
+                        model_ref="omp-m",
+                        api_key_env=None,
+                        adapter="omp-cli-v1",
+                        harness_name="omp",
+                    ),
+                    SlotId("slot-opencode"): LocalSlotBinding(
+                        endpoint_ref="cli://opencode",
+                        model_ref="omo-m",
+                        api_key_env=None,
+                        adapter="opencode-cli-v1",
+                        harness_name="omo",
+                    ),
+                }
+            ),
+        )
+        reg = create_default_registry(discover_entry_points=False)
+
+        class _LookupHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/api/v1/agents/ag_hist":
+                    body = json.dumps(
+                        {
+                            "id": "ag_hist",
+                            "name": "hist-omo",
+                            "harness": "omo",
+                            "model": "omo-m",
+                            "deleted_at": "2026-12-20T00:00:00Z",
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LookupHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            agents = (
+                FactoryAgentSummary("ag_del", "del-codex", "codex", "codex-m", deleted=True),
+            )
+            raw_records: list[dict[str, object]] = [
+                {
+                    "id": 1,
+                    "agent": "ag_created",
+                    "source": "server",
+                    "at": "2026-12-20T12:00:00Z",
+                    "type": "agent_created",
+                    "payload": {"harness": "omp", "model": "omp-m"},
+                },
+                {
+                    "id": 2,
+                    "agent": "ag_hist",
+                    "turn": "tu_h",
+                    "source": "adapter",
+                    "at": "2026-12-20T12:01:00Z",
+                    "type": "turn_end",
+                    "payload": {"outcome": "completed"},
+                },
+                {
+                    "id": 3,
+                    "agent": "ag_404",
+                    "turn": "tu_404",
+                    "source": "adapter",
+                    "at": "2026-12-20T12:02:00Z",
+                    "type": "turn_end",
+                    "payload": {"outcome": "completed"},
+                },
+            ]
+            resolved = resolve_agent_slot_map(
+                overlay,
+                agents=agents,
+                raw_records=raw_records,
+                client=client,
+                registry=reg,
+            )
+            self.assertEqual(resolved["ag_del"], SlotId("slot-codex"))
+            self.assertEqual(resolved["ag_created"], SlotId("slot-omp"))
+            self.assertEqual(resolved["ag_hist"], SlotId("slot-opencode"))
+            self.assertNotIn("ag_404", resolved)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_run_pipeline_cycle_all_slots_circuit_open_and_verify_drops_unmapped(self) -> None:
+        policy = _router_policy()
+        overlay = _remote_only_overlay()
+        harness_cfg = _harness_config()
+        reg = create_default_registry(discover_entry_points=False)
+
+        raw_records: list[dict[str, object]] = [
+            {
+                "id": 1,
+                "agent": "ag_p",
+                "turn": "tu_p",
+                "source": "adapter",
+                "pod_run": "pr_1",
+                "seq": 1,
+                "at": "2026-12-20T12:00:00Z",
+                "type": "turn_end",
+                "payload": {"outcome": "limited", "retry_after_s": 300},
+            },
+            {
+                "id": 2,
+                "agent": "ag_f",
+                "turn": "tu_f",
+                "source": "adapter",
+                "pod_run": "pr_2",
+                "seq": 1,
+                "at": "2026-12-20T12:00:05Z",
+                "type": "turn_end",
+                "payload": {"outcome": "limited", "retry_after_s": 300},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vault_path = Path(tmpdir) / "vault.jsonl"
+            root = Path(tmpdir) / "repo"
+            root.mkdir()
+            report = run_pipeline_cycle(
+                policy,
+                harness_cfg,
+                vault_path,
+                root,
+                overlay=overlay,
+                registry=reg,
+                raw_factory_records=raw_records,
+                agent_slot_map={
+                    "ag_p": SlotId("slot-primary"),
+                    "ag_f": SlotId("slot-fast"),
+                },
+                drop_unmapped_agents=True,
+                now=datetime(2026, 12, 20, 12, 0, 30, tzinfo=UTC),
+            )
+            self.assertEqual(report.route_reason, "all-slots-circuit-open")
+            self.assertEqual(report.selected_slot, SlotId("slot-primary"))
+
+        class _VerifyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/v1/agents?"):
+                    body: dict[str, object] = {
+                        "agents": [
+                            {
+                                "id": "ag_codex",
+                                "name": "codex-1",
+                                "harness": "codex",
+                                "model": "codex-m",
+                            }
+                        ],
+                        "next": "",
+                        "end": True,
+                    }
+                elif self.path == "/api/v1/logins":
+                    body = {"logins": []}
+                elif self.path.startswith("/api/v1/records?"):
+                    body = {
+                        "records": [
+                            {
+                                "id": 10,
+                                "agent": "ag_codex",
+                                "turn": "tu_1",
+                                "source": "adapter",
+                                "at": "2026-12-20T12:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                            {
+                                "id": 11,
+                                "agent": "ag_missing",
+                                "turn": "tu_2",
+                                "source": "adapter",
+                                "at": "2026-12-20T12:01:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "completed"},
+                            },
+                        ],
+                        "next": 11,
+                        "end": True,
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        verify_overlay = OverlayConfig(
+            schema_version="1.0",
+            overlay_id="verify-drop",
+            slots=MappingProxyType(
+                {
+                    SlotId("slot-codex"): LocalSlotBinding(
+                        endpoint_ref="cli://codex",
+                        model_ref="codex-m",
+                        api_key_env=None,
+                        adapter="codex-cli-v1",
+                        harness_name="codex",
+                    )
+                }
+            ),
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _VerifyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = FactoryApiClient(
+                FactoryClientConfig(
+                    server_url=f"http://127.0.0.1:{server.server_port}",
+                    token_env=None,
+                )
+            )
+            live = verify_factory_live(client, verify_overlay, registry=reg)
+            self.assertEqual(live.converted_trajectories, 1)
+            self.assertEqual(live.unmapped_agent_records, 1)
+        finally:
+            server.shutdown()
+            server.server_close()

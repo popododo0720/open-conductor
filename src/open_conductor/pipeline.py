@@ -16,7 +16,7 @@ from open_conductor.factory_client import (
     FactoryApiClient,
     FactoryLoginSummary,
 )
-from open_conductor.router import UCB1Router
+from open_conductor.router import NoAvailableSlotError, UCB1Router
 from open_conductor.types import (
     ContractError,
     HarnessConfig,
@@ -47,6 +47,7 @@ class CycleReport:
     unready_slots: tuple[SlotId, ...] = ()
     applied_patches: tuple[str, ...] = ()
     next_cursor: str | None = None
+    unmapped_agent_records: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +65,7 @@ class FactoryLiveReport:
     deduplicated_events: int
     fallback_triggers: tuple[str, ...]
     ok: bool
+    unmapped_agent_records: int = 0
 
 
 def filter_policy_by_overlay(
@@ -216,41 +218,120 @@ def apply_route_to_factory(
     return tuple(patched)
 
 
-def map_agents_to_slots(
-    agents: Sequence[FactoryAgentSummary],
+def _build_harness_slot_candidates(
     overlay: OverlayConfig,
-    *,
-    registry: AdapterRegistry | None = None,
-    load_plugins: bool = False,
-) -> dict[str, SlotId]:
-    """Map live non-deleted Factory agents to enabled overlay slots deterministically."""
-    effective_registry = registry if registry is not None else create_default_registry()
+    registry: AdapterRegistry,
+    load_plugins: bool,
+) -> dict[str, list[tuple[SlotId, str]]]:
     by_harness: dict[str, list[tuple[SlotId, str]]] = {}
     for slot_id in sorted(overlay.slots.keys(), key=str):
         binding = overlay.slots[slot_id]
         if not binding.enabled:
             continue
-        adapter = effective_registry.resolve_for_binding(
+        adapter = registry.resolve_for_binding(
             slot_id,
             binding,
             load_plugins=load_plugins,
         )
         runtime = adapter.resolve_runtime(slot_id, binding, env={})
         by_harness.setdefault(runtime.harness_name, []).append((slot_id, binding.model_ref))
+    return by_harness
+
+
+def _match_agent_slot(candidates: Sequence[tuple[SlotId, str]], model: str) -> SlotId:
+    matched_slot = candidates[0][0]
+    for slot_id, model_ref in candidates:
+        if model_ref == model:
+            return slot_id
+    return matched_slot
+
+
+def map_agents_to_slots(
+    agents: Sequence[FactoryAgentSummary],
+    overlay: OverlayConfig,
+    *,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+    include_deleted: bool = False,
+) -> dict[str, SlotId]:
+    """Map Factory agents to enabled overlay slots deterministically."""
+    effective_registry = registry if registry is not None else create_default_registry()
+    by_harness = _build_harness_slot_candidates(overlay, effective_registry, load_plugins)
 
     mapped: dict[str, SlotId] = {}
     for agent in agents:
-        if agent.deleted:
+        if agent.deleted and not include_deleted:
             continue
         candidates = by_harness.get(agent.harness)
         if not candidates:
             continue
-        matched_slot = candidates[0][0]
-        for slot_id, model_ref in candidates:
-            if model_ref == agent.model:
-                matched_slot = slot_id
-                break
-        mapped[agent.agent_id] = matched_slot
+        mapped[agent.agent_id] = _match_agent_slot(candidates, agent.model)
+    return mapped
+
+
+def resolve_agent_slot_map(
+    overlay: OverlayConfig,
+    *,
+    agents: Sequence[FactoryAgentSummary] = (),
+    raw_records: Sequence[Mapping[str, object]] = (),
+    client: FactoryApiClient | None = None,
+    registry: AdapterRegistry | None = None,
+    load_plugins: bool = False,
+) -> dict[str, SlotId]:
+    """Resolve live, deleted, and historical Factory agent IDs to enabled overlay slots."""
+    effective_registry = registry if registry is not None else create_default_registry()
+    by_harness = _build_harness_slot_candidates(overlay, effective_registry, load_plugins)
+    mapped = map_agents_to_slots(
+        agents,
+        overlay,
+        registry=effective_registry,
+        load_plugins=load_plugins,
+        include_deleted=True,
+    )
+
+    referenced_agents: set[str] = set()
+    for rec in raw_records:
+        raw_rec_agent = rec.get("agent")
+        if isinstance(raw_rec_agent, str) and raw_rec_agent:
+            referenced_agents.add(raw_rec_agent)
+        if rec.get("type") == "agent_created":
+            payload = rec.get("payload")
+            if isinstance(payload, Mapping):
+                raw_created_agent: object = (
+                    raw_rec_agent
+                    if isinstance(raw_rec_agent, str) and raw_rec_agent
+                    else payload.get("agent")
+                )
+                if not isinstance(raw_created_agent, str) or not raw_created_agent:
+                    raw_created_agent = payload.get("id")
+                raw_harness = payload.get("harness")
+                raw_model = payload.get("model")
+                model = raw_model if isinstance(raw_model, str) and raw_model else "default"
+                if (
+                    isinstance(raw_created_agent, str)
+                    and raw_created_agent
+                    and raw_created_agent not in mapped
+                    and isinstance(raw_harness, str)
+                    and raw_harness
+                ):
+                    candidates = by_harness.get(raw_harness)
+                    if candidates:
+                        mapped[raw_created_agent] = _match_agent_slot(candidates, model)
+
+    if client is not None:
+        for agent_id in sorted(referenced_agents):
+            if agent_id in mapped:
+                continue
+            try:
+                summary = client.get_agent(agent_id)
+            except ContractError as exc:
+                if "HTTP 404" in str(exc):
+                    continue
+                raise
+            candidates = by_harness.get(summary.harness)
+            if candidates:
+                mapped[summary.agent_id] = _match_agent_slot(candidates, summary.model)
+
     return mapped
 
 
@@ -309,12 +390,21 @@ def verify_factory_live(
         registry=effective_registry,
         load_plugins=load_plugins,
     )
+    historical_map = resolve_agent_slot_map(
+        overlay,
+        agents=agents,
+        raw_records=records_page.records,
+        client=client,
+        registry=effective_registry,
+        load_plugins=load_plugins,
+    )
     converted = convert_factory_records(
         records_page.records,
         slot_id=fallback_slot,
         policy_id=effective_policy_id,
         task_key=effective_task_key,
-        agent_slot_map=agent_slot_map,
+        agent_slot_map=historical_map,
+        drop_unmapped_agents=True,
     )
 
     return FactoryLiveReport(
@@ -331,6 +421,7 @@ def verify_factory_live(
         deduplicated_events=converted.deduplicated_events,
         fallback_triggers=tuple(trig.value for trig in converted.fallback_triggers),
         ok=not missing_harnesses and not unexpected_disabled,
+        unmapped_agent_records=converted.unmapped_agent_records,
     )
 
 
@@ -354,6 +445,7 @@ def run_pipeline_cycle(
     local_distillation_slot: SlotId | None = None,
     next_cursor: str | None = None,
     applied_patches: tuple[str, ...] = (),
+    drop_unmapped_agents: bool = False,
 ) -> CycleReport:
     """Run one end-to-end self-improvement cycle without requiring local inference."""
     effective_now = now if now is not None else datetime.now(UTC)
@@ -381,6 +473,7 @@ def run_pipeline_cycle(
     existing_records = vault.load_all()
     imported_records = 0
     vault_added = 0
+    unmapped_agent_records = 0
     if raw_factory_records:
         target_slot = (
             ingest_slot_id if ingest_slot_id is not None else active_policy.slots[0].slot_id
@@ -389,7 +482,7 @@ def run_pipeline_cycle(
             ingest_policy_id if ingest_policy_id is not None else active_policy.policy_id
         )
         target_task = ingest_task_key if ingest_task_key is not None else TaskKey("factory/sync")
-        if agent_slot_map:
+        if agent_slot_map is not None:
             converted = convert_factory_records(
                 raw_factory_records,
                 slot_id=target_slot,
@@ -397,6 +490,7 @@ def run_pipeline_cycle(
                 task_key=target_task,
                 agent_slot_map=agent_slot_map,
                 existing_records=existing_records,
+                drop_unmapped_agents=drop_unmapped_agents,
             )
         elif (
             overlay is not None
@@ -436,6 +530,7 @@ def run_pipeline_cycle(
                 existing_records=existing_records,
             )
         imported_records = len(converted.records)
+        unmapped_agent_records = converted.unmapped_agent_records
         for rec in converted.records:
             if vault.append(rec) is AppendStatus.ADDED:
                 vault_added += 1
@@ -444,8 +539,14 @@ def run_pipeline_cycle(
     admitted = filter_admitted_records(all_records)
 
     router = UCB1Router(routable_policy)
-    router.seed_from_records(all_records)
-    decision = router.select_slot(now=effective_now)
+    router.seed_from_records(all_records, now=effective_now)
+    try:
+        decision = router.select_slot(now=effective_now)
+        selected_slot = decision.slot_id
+        route_reason = decision.reason
+    except NoAvailableSlotError:
+        selected_slot = routable_policy.slots[0].slot_id
+        route_reason = "all-slots-circuit-open"
 
     compaction = run_sleep_compaction(
         repo_root, harness_config, all_records, now=effective_now
@@ -475,8 +576,8 @@ def run_pipeline_cycle(
         admitted_count=len(admitted),
         active_slots=active_slot_ids,
         skipped_unbound_slots=skipped_slots,
-        selected_slot=decision.slot_id,
-        route_reason=decision.reason,
+        selected_slot=selected_slot,
+        route_reason=route_reason,
         compaction_files_written=compaction.files_written,
         replay_samples=len(samples),
         evolution_proposals=len(proposals),
@@ -484,4 +585,5 @@ def run_pipeline_cycle(
         unready_slots=unready_slots,
         applied_patches=applied_patches,
         next_cursor=next_cursor,
+        unmapped_agent_records=unmapped_agent_records,
     )
