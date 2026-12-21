@@ -1600,3 +1600,227 @@ class TestCli(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_t18_evolve_weekly_apply_dry_run_pr_and_tunable_import(self) -> None:
+        harness_cfg = str(REPO_ROOT / "overlays" / "example" / "harness.example.json")
+        multi_policy = str(REPO_ROOT / "overlays" / "example" / "multi-agent.policy.example.json")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = tmp / "repo"
+            repo.mkdir()
+            (repo / "AGENTS.md").write_text("# Agents\nBase instructions.\n", encoding="utf-8")
+            (repo / ".agents" / "skills").mkdir(parents=True)
+            (repo / "harness").mkdir(parents=True)
+            router_policy_file = repo / "harness" / "routing_policy.json"
+            router_policy_file.write_text(
+                Path(multi_policy).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            ndjson_path = tmp / "records.ndjson"
+            ndjson_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "id": 1,
+                                "agent": "ag_codex",
+                                "turn": "tu_t18",
+                                "source": "adapter",
+                                "pod_run": "pr_1",
+                                "seq": 1,
+                                "at": "2026-12-20T10:00:00Z",
+                                "type": "turn_end",
+                                "payload": {"outcome": "limited", "retry_after_s": 30},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "id": 2,
+                                "agent": "ag_codex",
+                                "turn": "tu_t18",
+                                "source": "adapter",
+                                "pod_run": "pr_2",
+                                "seq": 1,
+                                "at": "2026-12-20T10:02:00Z",
+                                "type": "turn_end",
+                                "payload": {
+                                    "outcome": "completed",
+                                    "policy_params": {
+                                        "exploration_c": 1.1,
+                                        "part_instructions_concise": True,
+                                        "part_skills_verify": "strict",
+                                        "part_tools_timeout_s": 40,
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            vault_path = tmp / "vault.jsonl"
+            imp_proc = _run_cli(
+                "factory-import",
+                str(ndjson_path),
+                "--slot-id",
+                "slot-codex",
+                "--policy-id",
+                "ucb1-multi-v1",
+                "--task-key",
+                "factory/t18",
+                "--policy",
+                str(router_policy_file),
+                "--harness-config",
+                harness_cfg,
+                "--repo-root",
+                str(repo),
+                "--output",
+                str(vault_path),
+            )
+            self.assertEqual(imp_proc.returncode, 0, msg=imp_proc.stderr)
+            vault_lines = [
+                json.loads(line)
+                for line in vault_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(vault_lines), 2)
+            self.assertEqual(vault_lines[0]["policy_params"]["exploration_c"], 1.414)
+            self.assertIn("harness_revision", vault_lines[0]["policy_params"])
+            self.assertIn("prompt_revision", vault_lines[0]["policy_params"])
+            self.assertEqual(vault_lines[1]["policy_params"]["exploration_c"], 1.1)
+
+            pass_probes = tmp / "pass.json"
+            pass_probes.write_text(
+                json.dumps(
+                    {
+                        "baseline_golden": 0.95,
+                        "baseline_holdout": 0.9,
+                        "default_golden": 0.97,
+                        "default_holdout": 0.93,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dry_proc = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+                "--repo-root",
+                str(repo),
+                "--dry-run",
+                "--create-pr",
+                "--base-branch",
+                "main",
+            )
+            self.assertEqual(dry_proc.returncode, 0, msg=dry_proc.stderr)
+            dry_payload = json.loads(dry_proc.stdout)
+            self.assertTrue(dry_payload["apply"]["dry_run"])
+            self.assertEqual(dry_payload["apply"]["files_written"], [])
+            self.assertEqual(len(dry_payload["apply"]["changes"]), 4)
+            self.assertTrue(dry_payload["pr"]["dry_run"])
+            self.assertFalse(dry_payload["pr"]["executed"])
+            self.assertEqual(len(dry_payload["pr"]["commands"]), 5)
+            self.assertEqual(
+                json.loads(router_policy_file.read_text(encoding="utf-8"))["exploration_c"],
+                1.414,
+            )
+
+            fail_probes = tmp / "fail.json"
+            fail_probes.write_text(
+                json.dumps(
+                    {
+                        "baseline_golden": 0.95,
+                        "baseline_holdout": 0.9,
+                        "default_golden": 0.97,
+                        "default_holdout": 0.80,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rej_apply = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(fail_probes),
+                "--repo-root",
+                str(repo),
+                "--apply",
+            )
+            self.assertEqual(rej_apply.returncode, 0, msg=rej_apply.stderr)
+            rej_payload = json.loads(rej_apply.stdout)
+            self.assertEqual(rej_payload["apply"]["files_written"], [])
+            self.assertEqual(
+                json.loads(router_policy_file.read_text(encoding="utf-8"))["exploration_c"],
+                1.414,
+            )
+
+            apply_proc = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+                "--repo-root",
+                str(repo),
+                "--apply",
+            )
+            self.assertEqual(apply_proc.returncode, 0, msg=apply_proc.stderr)
+            apply_payload = json.loads(apply_proc.stdout)
+            self.assertFalse(apply_payload["apply"]["dry_run"])
+            self.assertEqual(len(apply_payload["apply"]["files_written"]), 4)
+            self.assertIn("harness/routing_policy.json", apply_payload["apply"]["files_written"])
+            self.assertIn("AGENTS.md", apply_payload["apply"]["files_written"])
+            self.assertIn(
+                ".agents/skills/evolution_params.json",
+                apply_payload["apply"]["files_written"],
+            )
+            self.assertIn("harness/tools.json", apply_payload["apply"]["files_written"])
+            self.assertEqual(
+                json.loads(router_policy_file.read_text(encoding="utf-8"))["exploration_c"],
+                1.1,
+            )
+
+            validate_updated = _run_cli(
+                "validate-contract",
+                "router-policy",
+                str(router_policy_file),
+            )
+            self.assertEqual(validate_updated.returncode, 0, msg=validate_updated.stderr)
+
+            bad_combo = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+                "--repo-root",
+                str(repo),
+                "--apply",
+                "--dry-run",
+            )
+            self.assertEqual(bad_combo.returncode, 2)
+            missing_root = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+                "--apply",
+            )
+            self.assertEqual(missing_root.returncode, 2)
+            bad_pr = _run_cli(
+                "evolve-weekly",
+                harness_cfg,
+                str(vault_path),
+                "--probes",
+                str(pass_probes),
+                "--repo-root",
+                str(repo),
+                "--create-pr",
+            )
+            self.assertEqual(bad_pr.returncode, 2)

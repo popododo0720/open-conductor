@@ -43,7 +43,7 @@ PYTHONPATH=src python3 -m open_conductor validate-contract overlay overlays/exam
 - `route-select`: select the next abstract slot with UCB1 scoring and circuit/backoff state.
 - `compact`: run idempotent daily sleep-time compaction on `PITFALLS.md` and `RUNBOOK.md`.
 - `replay-evolution`: execute $0 Dream-RSI offline replay and propose Harness^2 mutations.
-- `evolve-weekly`: execute weekly Propose-Probe-Compose evolution using Golden and hidden Holdout probe JSON results.
+- `evolve-weekly`: execute weekly Propose-Probe-Compose evolution using Golden and hidden Holdout probe JSON results, with optional `--apply`/`--dry-run` patching across all 8 Harness^2 files and `router_policy.json` plus deterministic `--create-pr` planning/execution.
 - `factory-import`: import Factory NDJSON event streams into scrubbed Vault records or JSONL.
 - `factory-sync`: pull paginated records from a live Factory API server (`FACTORY_SERVER_URL` / `FACTORY_TOKEN`) into scrubbed JSONL or a Vault, with optional `--overlay` multi-agent slot mapping and `--state-file` incremental cursor persistence.
 - `factory-verify`: verify live Factory agents, logins, and records against an overlay configuration (supports `--strict`).

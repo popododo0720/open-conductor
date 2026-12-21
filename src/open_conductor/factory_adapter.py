@@ -8,7 +8,15 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from open_conductor.contracts import scrub_trajectory_payload, validate_public_hygiene
-from open_conductor.types import ContractError, Outcome, PolicyId, SlotId, TaskKey, TrajectoryRecord
+from open_conductor.types import (
+    ContractError,
+    Outcome,
+    PolicyId,
+    PolicyParamValue,
+    SlotId,
+    TaskKey,
+    TrajectoryRecord,
+)
 
 FACTORY_DEFAULT_COOLING_SECONDS = 300
 FACTORY_MAX_SAFE_INT = 9007199254740991
@@ -115,6 +123,26 @@ def _require_str_mapping(raw: object, field: str) -> dict[str, object]:
     return parsed
 
 
+def _parse_tunable_policy_params(
+    raw: object,
+    field: str,
+) -> dict[str, PolicyParamValue]:
+    mapping = _require_str_mapping(raw, field)
+    parsed: dict[str, PolicyParamValue] = {}
+    for key, value in mapping.items():
+        if not key.strip():
+            raise ContractError(f"{field}: keys must be non-empty strings")
+        if isinstance(value, bool | str | int):
+            parsed[key] = value
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ContractError(f"{field}.{key}: float must be finite")
+            parsed[key] = value
+        else:
+            raise ContractError(f"{field}.{key}: expected string, number, or boolean")
+    return parsed
+
+
 def _require_safe_int(value: object, field: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ContractError(f"{field}: expected integer")
@@ -197,8 +225,14 @@ def convert_factory_records(
     agent_slot_map: Mapping[str, SlotId] | None = None,
     existing_records: Sequence[TrajectoryRecord] = (),
     drop_unmapped_agents: bool = False,
+    policy_params: Mapping[str, PolicyParamValue] | None = None,
 ) -> FactoryConversionResult:
     """Convert factory event records into scrubbed Open-Conductor TrajectoryRecords."""
+    base_policy_params: dict[str, PolicyParamValue] = (
+        _parse_tunable_policy_params(policy_params, "policy_params")
+        if policy_params is not None
+        else {}
+    )
     seen_keys: set[FactoryReplayKey] = set()
     skipped_deltas = 0
     deduplicated_events = 0
@@ -442,14 +476,21 @@ def convert_factory_records(
             attempt_counts[turn_id] = next_attempt
             attempt_id = f"{turn_id}.a{next_attempt}"
             parent_id = f"{turn_id}.a{next_attempt - 1}" if next_attempt > 1 else None
-            policy_params: dict[str, object] = {
-                "factory_source": source.value,
-                "factory_record_id": rec_id,
-            }
+            record_policy_params: dict[str, object] = dict(base_policy_params)
+            raw_payload_params = payload.get("policy_params")
+            if raw_payload_params is not None:
+                record_policy_params.update(
+                    _parse_tunable_policy_params(
+                        raw_payload_params,
+                        f"{field}.payload.policy_params",
+                    )
+                )
+            record_policy_params["factory_source"] = source.value
+            record_policy_params["factory_record_id"] = rec_id
             if backoff_s is not None:
-                policy_params["retry_backoff_s"] = backoff_s
+                record_policy_params["retry_backoff_s"] = backoff_s
             if rec_agent is not None:
-                policy_params["factory_agent"] = rec_agent
+                record_policy_params["factory_agent"] = rec_agent
 
             steps = pending_steps.pop(turn_id, [])
             raw_trajectory: dict[str, object] = {
@@ -460,7 +501,7 @@ def convert_factory_records(
                 "task_key": str(task_key),
                 "slot_id": str(effective_slot),
                 "policy_id": str(policy_id),
-                "policy_params": policy_params,
+                "policy_params": record_policy_params,
                 "eval_score": 1.0 if mapped_outcome is Outcome.SUCCESS else 0.0,
                 "sealed_eval_passed": False,
                 "pr_merged": False,

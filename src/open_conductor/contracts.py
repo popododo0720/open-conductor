@@ -764,6 +764,26 @@ def load_contract_schema(name: str, *, contracts_dir: Path | None = None) -> dic
     return parse_json_file(schema_path)
 
 
+def router_policy_to_dict(policy: RouterPolicy) -> dict[str, object]:
+    """Serialize an immutable RouterPolicy to a JSON-compatible dictionary."""
+    return {
+        "schema_version": policy.schema_version,
+        "policy_id": str(policy.policy_id),
+        "exploration_c": policy.exploration_c,
+        "slots": [
+            {
+                "slot_id": str(slot.slot_id),
+                "priority": slot.priority,
+                "max_consecutive_failures": slot.max_consecutive_failures,
+                "cooldown_seconds": slot.cooldown_seconds,
+                "rate_limit_backoff_seconds": slot.rate_limit_backoff_seconds,
+            }
+            for slot in policy.slots
+        ],
+        "fallback_order": [str(slot_id) for slot_id in policy.fallback_order],
+    }
+
+
 def trajectory_to_dict(record: TrajectoryRecord) -> dict[str, object]:
     """Serialize an immutable TrajectoryRecord to a JSON-compatible dictionary."""
     created = record.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
