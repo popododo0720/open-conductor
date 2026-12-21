@@ -48,6 +48,7 @@ class FactoryAgentSummary:
     model: str
     login_group: str | None = None
     deleted: bool = False
+    instructions: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +261,8 @@ def _parse_factory_agent_summary(
             login_group = raw_login_group
 
     deleted = bool(agent_map.get("deleted_at"))
+    raw_instructions = agent_map.get("instructions")
+    instructions = raw_instructions if isinstance(raw_instructions, str) else None
     return FactoryAgentSummary(
         agent_id=agent_id,
         name=raw_name,
@@ -267,6 +270,7 @@ def _parse_factory_agent_summary(
         model=raw_model,
         login_group=login_group,
         deleted=deleted,
+        instructions=instructions,
     )
 
 

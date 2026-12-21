@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 
+from open_conductor.contracts import validate_public_hygiene
 from open_conductor.types import AttemptId, ContractError, Outcome, TrajectoryRecord
-from open_conductor.vault import TraceObserver
+from open_conductor.vault import TraceObserver, TrajectoryVault
 
 DEFAULT_INCIDENT_FREE_WINDOW = timedelta(hours=24)
 
@@ -36,6 +39,23 @@ class AdmissionDecision:
     state: AdmissionState
     admitted: bool
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionEvidenceUpdate:
+    attempt_id: AttemptId
+    sealed_eval_passed: bool | None = None
+    pr_merged_at: datetime | None = None
+    pr_closed_unmerged: bool = False
+    incident_reported: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionPromotionReport:
+    evaluated: int
+    promoted_attempts: tuple[AttemptId, ...]
+    newly_admitted: tuple[AttemptId, ...]
+    rejected_attempts: tuple[AttemptId, ...]
 
 
 def _require_aware_datetime(value: datetime, field: str) -> None:
@@ -302,3 +322,277 @@ class AdmissionTracker:
 def filter_admitted_records(records: Sequence[TrajectoryRecord]) -> tuple[TrajectoryRecord, ...]:
     """Return scrubbed, successful records that satisfy all 3x admission gates."""
     return tuple(record for record in records if record.passes_triple_filter())
+
+
+def _parse_optional_rfc3339(raw: object, field: str) -> datetime | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ContractError(f"{field}: expected RFC 3339 string or null")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ContractError(f"{field}: invalid RFC 3339 timestamp {raw!r}") from exc
+    _require_aware_datetime(parsed, field)
+    return parsed
+
+
+def parse_admission_evidence_mapping(
+    raw: Mapping[str, object],
+    *,
+    field: str = "admission_evidence",
+) -> AdmissionEvidenceUpdate:
+    """Validate and parse a JSON mapping into an AdmissionEvidenceUpdate."""
+    if not isinstance(raw, Mapping):
+        raise ContractError(f"{field}: expected JSON object")
+    data: dict[str, object] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            raise ContractError(f"{field}: object keys must be strings")
+        data[key] = value
+    validate_public_hygiene(data, field=field)
+
+    raw_attempt = data.get("attempt_id")
+    if not isinstance(raw_attempt, str) or not raw_attempt.strip() or "\x00" in raw_attempt:
+        raise ContractError(f"{field}.attempt_id: expected non-empty string")
+
+    raw_sealed = data.get("sealed_eval_passed")
+    if raw_sealed is not None and not isinstance(raw_sealed, bool):
+        raise ContractError(f"{field}.sealed_eval_passed: expected boolean or null")
+
+    pr_merged_at = _parse_optional_rfc3339(data.get("pr_merged_at"), f"{field}.pr_merged_at")
+
+    raw_closed = data.get("pr_closed_unmerged", False)
+    if not isinstance(raw_closed, bool):
+        raise ContractError(f"{field}.pr_closed_unmerged: expected boolean")
+
+    raw_incident = data.get("incident_reported", False)
+    if not isinstance(raw_incident, bool):
+        raise ContractError(f"{field}.incident_reported: expected boolean")
+
+    return AdmissionEvidenceUpdate(
+        attempt_id=AttemptId(raw_attempt),
+        sealed_eval_passed=raw_sealed,
+        pr_merged_at=pr_merged_at,
+        pr_closed_unmerged=raw_closed,
+        incident_reported=raw_incident,
+    )
+
+
+def parse_admission_evidence_file(path: Path) -> tuple[AdmissionEvidenceUpdate, ...]:
+    """Load admission evidence updates from a JSON or JSONL file; returns empty if absent."""
+    if not path.exists():
+        return ()
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ContractError(f"{path}: unable to read admission evidence: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ContractError(f"{path}: invalid UTF-8 in admission evidence") from exc
+
+    stripped = raw_text.strip()
+    if not stripped:
+        return ()
+
+    try:
+        loaded: object = json.loads(stripped)
+    except json.JSONDecodeError:
+        loaded = None
+
+    if isinstance(loaded, list):
+        items: list[AdmissionEvidenceUpdate] = []
+        for idx, item in enumerate(loaded):
+            if not isinstance(item, Mapping):
+                raise ContractError(f"{path}[{idx}]: expected JSON object")
+            items.append(
+                parse_admission_evidence_mapping(item, field=f"admission_evidence[{idx}]")
+            )
+        return tuple(items)
+
+    if isinstance(loaded, Mapping):
+        if "evidence" in loaded:
+            raw_list = loaded["evidence"]
+            if not isinstance(raw_list, Sequence) or isinstance(raw_list, str | bytes | bytearray):
+                raise ContractError(f"{path}.evidence: expected JSON array")
+            items = []
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, Mapping):
+                    raise ContractError(f"{path}.evidence[{idx}]: expected JSON object")
+                items.append(
+                    parse_admission_evidence_mapping(
+                        item, field=f"admission_evidence.evidence[{idx}]"
+                    )
+                )
+            return tuple(items)
+        return (parse_admission_evidence_mapping(loaded, field="admission_evidence"),)
+
+    updates: list[AdmissionEvidenceUpdate] = []
+    for line_no, line in enumerate(raw_text.splitlines(), 1):
+        entry_line = line.strip()
+        if not entry_line:
+            continue
+        try:
+            obj: object = json.loads(entry_line)
+        except json.JSONDecodeError as exc:
+            raise ContractError(f"{path}:{line_no}: invalid JSON: {exc.msg}") from exc
+        if not isinstance(obj, Mapping):
+            raise ContractError(f"{path}:{line_no}: expected JSON object")
+        updates.append(
+            parse_admission_evidence_mapping(obj, field=f"admission_evidence:{line_no}")
+        )
+    return tuple(updates)
+
+
+def extract_admission_updates_from_factory_records(
+    raw_records: Sequence[Mapping[str, object]],
+) -> tuple[AdmissionEvidenceUpdate, ...]:
+    """Extract 3x admission evidence updates from Factory admission_event records."""
+    updates: list[AdmissionEvidenceUpdate] = []
+    for idx, rec in enumerate(raw_records):
+        if rec.get("type") != "admission_event":
+            continue
+        payload = rec.get("payload")
+        if not isinstance(payload, Mapping):
+            raise ContractError(f"records[{idx}].payload: expected object for admission_event")
+        updates.append(
+            parse_admission_evidence_mapping(
+                payload,
+                field=f"records[{idx}].payload",
+            )
+        )
+    return tuple(updates)
+
+
+def _merge_evidence_updates(
+    updates: Sequence[AdmissionEvidenceUpdate],
+) -> dict[AttemptId, AdmissionEvidenceUpdate]:
+    merged: dict[AttemptId, AdmissionEvidenceUpdate] = {}
+    for item in updates:
+        prev = merged.get(item.attempt_id)
+        if prev is None:
+            merged[item.attempt_id] = item
+            continue
+        sealed: bool | None
+        if prev.sealed_eval_passed is False or item.sealed_eval_passed is False:
+            sealed = False
+        elif prev.sealed_eval_passed is True or item.sealed_eval_passed is True:
+            sealed = True
+        else:
+            sealed = None
+
+        merged_at = prev.pr_merged_at
+        if item.pr_merged_at is not None and (
+            merged_at is None or item.pr_merged_at < merged_at
+        ):
+            merged_at = item.pr_merged_at
+
+        merged[item.attempt_id] = AdmissionEvidenceUpdate(
+            attempt_id=item.attempt_id,
+            sealed_eval_passed=sealed,
+            pr_merged_at=merged_at,
+            pr_closed_unmerged=prev.pr_closed_unmerged or item.pr_closed_unmerged,
+            incident_reported=prev.incident_reported or item.incident_reported,
+        )
+    return merged
+
+
+def apply_admission_promotions(
+    vault: TrajectoryVault,
+    updates: Sequence[AdmissionEvidenceUpdate],
+    *,
+    now: datetime,
+    window: timedelta = DEFAULT_INCIDENT_FREE_WINDOW,
+) -> AdmissionPromotionReport:
+    """Evaluate 3x admission updates and monotonically promote matching vault records."""
+    _require_aware_datetime(now, "now")
+    if not updates:
+        return AdmissionPromotionReport(
+            evaluated=0,
+            promoted_attempts=(),
+            newly_admitted=(),
+            rejected_attempts=(),
+        )
+
+    merged_updates = _merge_evidence_updates(updates)
+    records_by_id = {rec.attempt_id: rec for rec in vault.load_all()}
+
+    evaluated = 0
+    promoted: list[AttemptId] = []
+    newly_admitted: list[AttemptId] = []
+    rejected: list[AttemptId] = []
+
+    for attempt_id in sorted(merged_updates, key=str):
+        record = records_by_id.get(attempt_id)
+        if record is None:
+            continue
+        evaluated += 1
+        upd = merged_updates[attempt_id]
+        if upd.pr_merged_at is not None and now < upd.pr_merged_at:
+            continue
+
+        sealed_val: bool | None
+        if record.sealed_eval_passed:
+            sealed_val = True
+        else:
+            sealed_val = upd.sealed_eval_passed
+
+        decision = evaluate_admission(
+            AdmissionEvidence(
+                attempt_id=attempt_id,
+                scrubbed=record.scrubbed,
+                outcome=record.outcome,
+                sealed_eval_passed=sealed_val,
+                pr_merged_at=upd.pr_merged_at,
+                pr_closed_unmerged=upd.pr_closed_unmerged,
+                incident_reported=upd.incident_reported,
+            ),
+            now=now,
+            window=window,
+        )
+        if decision.state is AdmissionState.REJECTED:
+            rejected.append(attempt_id)
+            continue
+
+        want_sealed = (
+            True
+            if sealed_val is True
+            and not record.sealed_eval_passed
+            and decision.state
+            in (
+                AdmissionState.SEALED_PASSED,
+                AdmissionState.PR_MERGED,
+                AdmissionState.ADMITTED,
+            )
+            else None
+        )
+        want_merged = (
+            True
+            if upd.pr_merged_at is not None
+            and not record.pr_merged
+            and decision.state in (AdmissionState.PR_MERGED, AdmissionState.ADMITTED)
+            else None
+        )
+        want_incident_free = (
+            True
+            if decision.state is AdmissionState.ADMITTED and not record.incident_free_24h
+            else None
+        )
+
+        if any(flag is not None for flag in (want_sealed, want_merged, want_incident_free)):
+            was_admitted = record.passes_triple_filter()
+            updated = vault.promote(
+                attempt_id,
+                sealed_eval_passed=want_sealed,
+                pr_merged=want_merged,
+                incident_free_24h=want_incident_free,
+            )
+            promoted.append(attempt_id)
+            if not was_admitted and updated.passes_triple_filter():
+                newly_admitted.append(attempt_id)
+
+    return AdmissionPromotionReport(
+        evaluated=evaluated,
+        promoted_attempts=tuple(promoted),
+        newly_admitted=tuple(newly_admitted),
+        rejected_attempts=tuple(rejected),
+    )
